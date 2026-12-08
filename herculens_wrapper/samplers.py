@@ -725,46 +725,58 @@ def evaluate_mcmc_source_pixels_summary(prob_model, samples, save_path, save_npy
     an additional pixel-area conversion.
     """
     key = 'pixels_wn_source_grid'
-    if key not in samples:
+    if 'pixels_source_grid' not in samples and key not in samples:
         return None
     try:
-        import jax
-        import jax.numpy as jnp
-        from herculens_wrapper.models import PowerSpectrum
+        if 'pixels_source_grid' in samples:
+            rec_sources = np.asarray(samples['pixels_source_grid'], dtype=np.float64)
+        else:
+            import jax
+            import jax.numpy as jnp
+            from herculens_wrapper.models import PowerSpectrum
 
-        p_wn_arr = jnp.asarray(samples['pixels_wn_source_grid'], dtype=jnp.float64)
-        n_arr = jnp.asarray(np.ravel(samples['n_source_grid']), dtype=jnp.float64)
-        sigma_arr = jnp.asarray(np.ravel(samples['sigma_source_grid']), dtype=jnp.float64)
-        rho_arr = jnp.asarray(np.ravel(samples['rho_source_grid']), dtype=jnp.float64)
+            p_wn_arr = jnp.asarray(samples['pixels_wn_source_grid'], dtype=jnp.float64)
+            n_arr = jnp.asarray(np.ravel(samples['n_source_grid']), dtype=jnp.float64)
+            sigma_arr = jnp.asarray(np.ravel(samples['sigma_source_grid']), dtype=jnp.float64)
+            rho_arr = jnp.asarray(np.ravel(samples['rho_source_grid']), dtype=jnp.float64)
 
-        ny, nx = p_wn_arr.shape[1], p_wn_arr.shape[2]
-        k_grid = PowerSpectrum.K_grid((ny, nx))
-        k_values = jnp.asarray(k_grid.k)
+            ny, nx = p_wn_arr.shape[1], p_wn_arr.shape[2]
+            k_grid = PowerSpectrum.K_grid((ny, nx))
+            k_values = jnp.asarray(k_grid.k)
 
-        is_positive = True
-        if hasattr(prob_model, 'pixelated_prior') and isinstance(prob_model.pixelated_prior, dict):
-            is_positive = bool(prob_model.pixelated_prior.get('positive', True))
+            pixelated_prior = getattr(prob_model, 'pixelated_prior', None)
+            if not isinstance(pixelated_prior, dict):
+                pixelated_prior = {}
+                param_list = getattr(prob_model, 'param_list', None)
+                if isinstance(param_list, dict):
+                    for src_params in param_list.get('source_light_params_list', []):
+                        if isinstance(src_params, dict) and isinstance(src_params.get('pixelated_prior'), dict):
+                            pixelated_prior = src_params['pixelated_prior']
+                            break
 
-        def single_source_pixels(n, sigma, rho, p_wn):
-            scale = jnp.sqrt(PowerSpectrum.P_Matern(k_values, n, sigma, rho, k_zero=0.0))
-            pixels = jnp.fft.irfft2(PowerSpectrum.pack_fft_values(p_wn * scale), s=scale.shape, norm='ortho')
-            if is_positive:
-                return jax.nn.softplus(100.0 * pixels) / 100.0
-            return pixels
+            is_positive = bool(pixelated_prior.get('positive', True))
+            k_zero = pixelated_prior.get('k_zero', None)
 
-        vmap_fn = jax.jit(jax.vmap(single_source_pixels))
+            def single_source_pixels(n, sigma, rho, p_wn):
+                scale = jnp.sqrt(PowerSpectrum.P_Matern(k_values, n, sigma, rho, k_zero=k_zero))
+                pixels = jnp.fft.irfft2(PowerSpectrum.pack_fft_values(p_wn * scale), s=scale.shape, norm='ortho')
+                if is_positive:
+                    return jax.nn.softplus(100.0 * pixels) / 100.0 + 1e-30
+                return pixels
 
-        n_samples_total = len(p_wn_arr)
-        # Fewer, larger transfers reduce JAX dispatch and GPU-to-CPU overhead
-        # while remaining modest for the supported ~100x100 source grids.
-        batch_size = 1000
-        all_rec_sources = []
-        for b in range(0, n_samples_total, batch_size):
-            b_end = min(b + batch_size, n_samples_total)
-            batch_srcs = vmap_fn(n_arr[b:b_end], sigma_arr[b:b_end], rho_arr[b:b_end], p_wn_arr[b:b_end])
-            all_rec_sources.append(np.asarray(batch_srcs))
+            vmap_fn = jax.jit(jax.vmap(single_source_pixels))
 
-        rec_sources = np.concatenate(all_rec_sources, axis=0)
+            n_samples_total = len(p_wn_arr)
+            # Fewer, larger transfers reduce JAX dispatch and GPU-to-CPU overhead
+            # while remaining modest for the supported ~100x100 source grids.
+            batch_size = 1000
+            all_rec_sources = []
+            for b in range(0, n_samples_total, batch_size):
+                b_end = min(b + batch_size, n_samples_total)
+                batch_srcs = vmap_fn(n_arr[b:b_end], sigma_arr[b:b_end], rho_arr[b:b_end], p_wn_arr[b:b_end])
+                all_rec_sources.append(np.asarray(batch_srcs))
+
+            rec_sources = np.concatenate(all_rec_sources, axis=0)
 
         median_src = np.median(rec_sources, axis=0)
         p16_src = np.percentile(rec_sources, 16, axis=0)

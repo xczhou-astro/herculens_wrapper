@@ -1813,6 +1813,7 @@ def create_prob_model(
 
     model_instance = ProbModel()
     model_instance.prior_type = prior_type
+    model_instance.pixelated_prior = pixelated_prior
     model_instance.starlet = starlet
     model_instance.regul_weights = regul_weights
     model_instance.nscales = nscales
