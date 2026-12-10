@@ -5,6 +5,7 @@ register_mass_profiles()
 from .collections import LensProfileCollection
 from .config_export import detect_gpus, export_wrapper_config
 from .data import SingleBandData
+from .extinction import ExtinctionScreen
 from .multiband import MultiBandData, MultiBandFitResult, MultiBandModel, MultiBandProfileCollection, MultiBandResultsCombination
 from .models import ModelDefinition
 from .parameters import (
@@ -22,7 +23,7 @@ from .mass_posterior import summarize_hmc_lens
 from .utils import fit_analytic_pixelated_source
 from .visualization import plot_single_band_data
 __all__ = [
-    "EPL", "FitResult", "GNFWHalo", "GNFWHaloMGE", "LensGeometry", "LensProfileCollection",
+    "EPL", "ExtinctionScreen", "FitResult", "GNFWHalo", "GNFWHaloMGE", "LensGeometry", "LensProfileCollection",
     "LightProfile", "MassProfile", "ModelDefinition", "MultiBandData",
     "MultiBandFitResult", "MultiBandModel", "MultiBandProfileCollection",
     "MultiBandResultsCombination", "NFW", "NFWEllipseHalo", "NFWHalo",

@@ -57,6 +57,9 @@ def create_multiband_prob_model(
     fixed_lens_mass_by_band=None,
     fixed_lens_light_by_band=None,
     band_specific_lens_mass_parameters=None,
+    share_mass_centers=False,
+    source_color_priors=None,
+    extinction_peak_prior=None,
 ):
     """Build a joint likelihood with shared mass shape and per-band mass centres."""
     if not bands:
@@ -66,7 +69,7 @@ def create_multiband_prob_model(
         (index, key)
         for index, mass_model in enumerate(lens_mass_params_list)
         for key in mass_model
-        if key in _DEFAULT_BAND_SPECIFIC_LENS_MASS_KEYS
+        if not share_mass_centers and key in _DEFAULT_BAND_SPECIFIC_LENS_MASS_KEYS
     }
     band_specific.update(band_specific_lens_mass_parameters or ())
 
@@ -75,9 +78,10 @@ def create_multiband_prob_model(
 
     holders = []
     band_models = []
-    for band in bands:
+    for index, band in enumerate(bands):
         holder = {}
         holders.append(holder)
+        inherit_source = source_color_priors is not None and index > 0
         band_models.append(create_prob_model(
             band['param_list'],
             band['type_list'],
@@ -96,7 +100,29 @@ def create_multiband_prob_model(
             exposure_time=band.get('exposure_time'),
             background_rms=band.get('background_rms'),
             background_rms_prior=band.get('background_rms_prior'),
+            fix_source_light=inherit_source,
+            kwargs_source_light_fixed=(lambda holder=holder: holder['kwargs_source'])
+            if inherit_source else None,
+            extra_model_kwargs=(lambda holder=holder: holder['extra_kwargs'])
+            if extinction_peak_prior is not None else None,
         ))
+
+    def extra_kwargs(peak):
+        return {} if extinction_peak_prior is None else {'kwargs_extinction': {'peak_av': peak}}
+
+    def scale_source(source, color):
+        return [
+            {'pixels': values['pixels'] * color} if 'pixels' in values
+            else {**values, 'amp': values['amp'] * color}
+            for values in source
+        ]
+
+    def parameter_value(prior, key, params=None):
+        if not is_sampled_prior(prior):
+            return float(prior)
+        if params is not None:
+            return params[key]
+        return _sample_param_from_prior(key, 'scale', prior)
 
     def _site_value(params, band, site):
         joint_site = f"{band['site_prefix']}/{site}"
@@ -156,6 +182,8 @@ def create_multiband_prob_model(
     def posterior_site_order():
         """Return joint latent sites in the configured component order."""
         order = []
+        if is_sampled_prior(extinction_peak_prior):
+            order.append('extinction_peak_av')
 
         for index, mass_model in enumerate(lens_mass_params_list):
             if isinstance(mass_model, dict):
@@ -164,7 +192,7 @@ def create_multiband_prob_model(
                     if not is_band_specific(index, key)
                 )
 
-        for band in bands:
+        for band_index, band in enumerate(bands):
             prefix = f"{band['site_prefix']}/"
             param_list = band['param_list']
             for index, mass_model in enumerate(param_list.get('lens_mass_params_list', [])):
@@ -207,13 +235,18 @@ def create_multiband_prob_model(
             for index, point_source_model in enumerate(param_list.get('point_source_params_list', [])):
                 if isinstance(point_source_model, dict):
                     order.extend(f'{prefix}ps_{key}_{index}' for key in point_source_model)
+            if source_color_priors is not None and band_index > 0:
+                order.append(f'{prefix}source_color_scale')
         return order
 
     class MultiBandProbModel(NumpyroModel):
         def model(self):
             fixed_mass_mode = fixed_lens_mass is not None or fixed_lens_mass_by_band is not None
             shared_values = None if fixed_mass_mode else _sample_shared_mass_values()
-            for band, holder, band_model in zip(bands, holders, band_models):
+            peak = (None if extinction_peak_prior is None else
+                    parameter_value(extinction_peak_prior, 'extinction_peak_av'))
+            reference_source = None
+            for index, (band, holder, band_model) in enumerate(zip(bands, holders, band_models)):
                 if fixed_mass_mode:
                     kwargs_lens = fixed_mass_for_band(band)
                 else:
@@ -222,11 +255,21 @@ def create_multiband_prob_model(
                             {}, band, sample_centers=True, shared_values=shared_values,
                         )
                 holder['kwargs_lens'] = kwargs_lens
-                numpyro.handlers.scope(band_model.model, prefix=band['site_prefix'])()
+                holder['extra_kwargs'] = extra_kwargs(peak)
+                with numpyro.handlers.scope(prefix=band['site_prefix']):
+                    if source_color_priors is not None and index > 0:
+                        scale = parameter_value(source_color_priors[band['name']], 'source_color_scale')
+                        holder['kwargs_source'] = scale_source(reference_source, scale)
+                    source = band_model.model()
+                if index == 0:
+                    reference_source = source
 
         def params2kwargs_by_band(self, params):
             results = {}
-            for band, holder, band_model in zip(bands, holders, band_models):
+            peak = (None if extinction_peak_prior is None else
+                    parameter_value(extinction_peak_prior, 'extinction_peak_av', params))
+            reference_source = None
+            for index, (band, band_model) in enumerate(zip(bands, band_models)):
                 fixed_mass_mode = fixed_lens_mass is not None or fixed_lens_mass_by_band is not None
                 kwargs_lens = (
                     fixed_mass_for_band(band)
@@ -238,9 +281,17 @@ def create_multiband_prob_model(
                     for key, value in params.items()
                     if key.startswith(prefix)
                 }
-                results[band['name']] = band_model.params2kwargs(
-                    band_params, kwargs_lens_override=kwargs_lens,
+                inherited_source = None
+                if source_color_priors is not None and index > 0:
+                    scale = parameter_value(source_color_priors[band['name']],
+                                            'source_color_scale', band_params)
+                    inherited_source = scale_source(reference_source, scale)
+                kwargs = band_model.params2kwargs(
+                    band_params, kwargs_lens_override=kwargs_lens, kwargs_source_override=inherited_source,
                 )
+                if index == 0:
+                    reference_source = kwargs['kwargs_source']
+                results[band['name']] = {**kwargs, **extra_kwargs(peak)}
             return results
 
         def params2kwargs(self, params):

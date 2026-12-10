@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "herculens_wrapper"
+version = "0.1.0"
+description = "Probabilistic lens modeling with Herculens"
+requires-python = ">=3.10"
+dependencies = [
+    "herculens>=0.3.0",
+    "six",
+    "jax>=0.7",
+    "jaxinterp2d @ git+https://github.com/adam-coogan/jaxinterp2d.git@98810756e69ffe0162defa8815383f858c57233a",
+    "numpyro>=0.13",
+    "optax>=0.1.7",
+    "numpy",
+    "scipy",
+    "astropy",
+    "h5py",
+    "matplotlib",
+    "scikit-image",
+    "scikit-learn",
+    "corner",
+    "arviz",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+composite = ["jax-lensing-profiles @ git+https://github.com/Herculens/Jax-Lensing-Profiles.git@bf5a72c245706e6ba272df6df9d86be2734e4661"]
+
+[tool.setuptools.packages.find]
+include = ["herculens_wrapper*"]

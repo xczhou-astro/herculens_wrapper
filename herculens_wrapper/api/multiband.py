@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
 import pickle
 from pathlib import Path
@@ -15,6 +15,7 @@ from ..priors import is_sampled_prior
 
 from .collections import LensProfileCollection
 from .data import SingleBandData
+from .extinction import ExtinctionScreen
 from ._logging import RunContext, format_configuration, logged_model_run, logged_result_output
 from .models import ModelDefinition, count_physical_parameters, is_pixelated_latent_site
 from .samplers import SamplerConfig, _validate_hmc_batch_size
@@ -123,13 +124,14 @@ class MultiBandData:
 class MultiBandProfileCollection:
     """Shared lens mass plus per-band light/source profile declarations."""
     def __init__(self, *, shared: LensProfileCollection, bands: Mapping[str, LensProfileCollection],
-                 unshared: Mapping[str, Any] | None = None):
+                 unshared: Mapping[str, Any] | None = None, share_mass_centers: bool = False):
         if shared.lens_mass is None:
             raise ValueError("shared must define lens_mass.")
         if not bands: raise ValueError("bands must not be empty.")
         unknown = set(unshared or {}) - set(bands)
         if unknown: raise KeyError(f"unshared names unknown band(s): {sorted(unknown)}")
         self.shared, self.bands, self.unshared = shared, dict(bands), deepcopy(unshared or {})
+        self.share_mass_centers = share_mass_centers
         for name, collection in self.bands.items():
             if collection.lens_mass is not None:
                 raise ValueError(f"{name}: lens_mass belongs in shared; use unshared for band-specific priors.")
@@ -169,7 +171,7 @@ class MultiBandProfileCollection:
             (index, key)
             for index, profile in enumerate(self.shared.lens_mass)
             for key in profile.parameters
-            if key in {"center_x", "center_y"}
+            if not self.share_mass_centers and key in {"center_x", "center_y"}
         }
         for name, values in self.unshared.items():
             for index, entries in values.get("lens_mass", {}).items():
@@ -224,20 +226,15 @@ class MultiBandFitResult:
         """Return the shared lens block, excluding explicitly independent keys."""
         reference_band = self._model.observations.band_names[0]
         shared = deepcopy(kwargs_by_band[reference_band]["kwargs_lens"])
-        mass_profiles = self._model.profiles.shared.lens_mass
-        if not isinstance(mass_profiles, (list, tuple)) and not hasattr(mass_profiles, "profiles"):
-            mass_profiles = [mass_profiles]
-        for index, profile in enumerate(mass_profiles):
-            for key in ("center_x", "center_y"):
-                shared[index].pop(key, None)
-            for keys in profile.independent_parameters.values():
-                for key in keys:
-                    shared[index].pop(key, None)
+        for index, key in self._model.prob_model.band_specific_lens_mass_parameters:
+            shared[index].pop(key, None)
         return shared
 
     def _joint_corner_site_order(self) -> list[str]:
         """Return joint latent sites in physical declaration order."""
         order: list[str] = []
+        if "extinction_peak_av" in self.parameters:
+            order.append("extinction_peak_av")
         for index, definition in enumerate(self._model.prob_model.lens_mass_params_list):
             for key in definition:
                 if (index, key) not in self._model.prob_model.band_specific_lens_mass_parameters:
@@ -255,6 +252,8 @@ class MultiBandFitResult:
                 order.extend(f"{prefix}source_{key}_{index}" for key in definition)
             for index, definition in enumerate(parameters.get("point_source_params_list", [])):
                 order.extend(f"{prefix}ps_{key}_{index}" for key in definition)
+            if f"{prefix}source_color_scale" in self.parameters:
+                order.append(f"{prefix}source_color_scale")
         return order
 
     @property
@@ -442,6 +441,7 @@ class MultiBandFitResult:
                     "kwargs_by_band": kwargs_json_by_band,
                     "kwargs_lens": shared_lens,
                     "likelihood_parameters_by_band": likelihood_parameters_by_band,
+                    "joint_parameters": self._model._joint_photometry_parameters(self.parameters),
                 },
                 stream, indent=2, default=json_serializer,
             )
@@ -543,13 +543,24 @@ class MultiBandFitResult:
 
 
 class MultiBandModel:
-    """Joint multi-band model; first version supports parametric SVI."""
+    """Joint multi-band model with optional shared source color and dust."""
     def __init__(self, *, observations: MultiBandData, profiles: MultiBandProfileCollection,
                  numerics: Mapping[str, Any] | None = None, source_grid_scale: float = 1.0,
-                 likelihood_scale: float = 1.0):
+                 likelihood_scale: float = 1.0,
+                 source_color_priors: Mapping[str, Any] | None = None,
+                 extinction: ExtinctionScreen | None = None):
         if set(observations.band_names) != set(profiles.bands):
             raise ValueError("observations and profiles must have identical band names.")
         self.observations, self.profiles = observations, profiles
+        if source_color_priors is not None:
+            if set(source_color_priors) != set(observations.band_names[1:]):
+                raise ValueError("Supply a color-amplitude prior for every band except the reference band.")
+            if profiles.band_specific_lens_mass_parameters():
+                raise ValueError("A shared source requires shared mass and centres on aligned image grids.")
+        if extinction is not None and set(extinction.bandpass) != set(observations.band_names):
+            raise ValueError("Supply an extinction bandpass for every observed band.")
+        self.source_color_priors = deepcopy(source_color_priors)
+        self.extinction = extinction
         self.numerics = dict(numerics or {"supersampling_factor": 1})
         self.source_grid_scale, self.likelihood_scale = float(source_grid_scale), float(likelihood_scale)
         self.prob_model = self.bands = None
@@ -587,6 +598,7 @@ class MultiBandModel:
                     for name, collection in self.profiles.bands.items()
                 },
                 "unshared": self.profiles.unshared,
+                "share_mass_centers": self.profiles.share_mass_centers,
             },
             "backend_definitions": {
                 name: {"types": definition[0], "parameters": definition[1]}
@@ -596,6 +608,8 @@ class MultiBandModel:
             "source_grid_scale": self.source_grid_scale,
             "likelihood_scale": self.likelihood_scale,
             "initialization_path": getattr(self, "initialization_path", None),
+            "source_color_priors": self.source_color_priors,
+            "extinction": asdict(self.extinction) if self.extinction is not None else None,
         }
         if sampler is not None:
             payload["sampler"] = {
@@ -633,6 +647,27 @@ class MultiBandModel:
                 source_grid_scale=self.source_grid_scale,
                 exposure_time=data.exposure_time, background_rms=data.background_rms,
             )
+            if self.extinction is not None:
+                if types.get("point_source_type_list"):
+                    raise ValueError("Extinction currently supports extended sources only.")
+                self.extinction.attach(name, lens_image)
+            if self.source_color_priors is not None:
+                src_types = types["source_light_type_list"]
+                src_params = params["source_light_params_list"]
+                if len(src_types) != 1 or src_types[0] not in ("PIXELATED", "SERSIC", "SERSIC_ELLIPSE"):
+                    raise ValueError("A shared source requires one Sérsic or one pixelated profile per band.")
+                if src_types == ["PIXELATED"]:
+                    pixel_grid = src_params[0].get("pixel_grid", src_params[0])
+                    if pixel_grid.get("pixel_adaptive_grid") or pixel_grid.get("grid_kind") == "ray_transformed_uniform":
+                        raise ValueError("A shared pixelated source requires a fixed grid.")
+                if bands:
+                    reference = bands[0]
+                    a, b = reference["lens_image"].Grid, lens_image.Grid
+                    if a.num_pixel_axes != b.num_pixel_axes or a.pixel_width != b.pixel_width:
+                        raise ValueError("A shared source currently requires aligned image cutouts on identical grids.")
+                    if (src_types != reference["type_list"]["source_light_type_list"]
+                            or src_params != reference["param_list"]["source_light_params_list"]):
+                        raise ValueError("Configure the same source profile and priors in every band.")
             bands.append({"name": name, "site_prefix": band_site_prefix(index, name), "lens_image": lens_image,
                 "image_data": data.likelihood_image, "noise_map": data.likelihood_noise, "fit_mask_bool": data.likelihood_mask,
                 "param_list": params, "type_list": types, "args": SimpleNamespace(likelihood_scale=self.likelihood_scale),
@@ -643,7 +678,20 @@ class MultiBandModel:
             bands, shared_params, shared_types,
             SimpleNamespace(likelihood_scale=self.likelihood_scale),
             band_specific_lens_mass_parameters=self.profiles.band_specific_lens_mass_parameters(),
+            **self._chromatic_options(),
         )
+
+    def _chromatic_options(self):
+        return {
+            "share_mass_centers": self.profiles.share_mass_centers,
+            "source_color_priors": self.source_color_priors,
+            "extinction_peak_prior": self.extinction.peak_av if self.extinction is not None else None,
+        }
+
+    @staticmethod
+    def _joint_photometry_parameters(parameters):
+        return {name: value for name, value in parameters.items()
+                if name == "extinction_peak_av" or name.endswith("/source_color_scale")}
 
     def initialize(
         self,
@@ -734,6 +782,9 @@ class MultiBandModel:
                     raise ValueError(f"{result_path}: missing inherited band(s) {sorted(missing)}.")
                 for band_name in self.observations.band_names:
                     self.initialization_paths_by_band[band_name] = self.initialization_path
+                for name, value in inherited.get("joint_parameters", {}).items():
+                    if name in self._joint_photometry_parameters(self.initial_parameters):
+                        self.initial_parameters[name] = np.asarray(value)
             self._apply_inherited_parametric_kwargs(kwargs_by_band, shared_mass_from=shared_mass_from)
             source_kind = "pixelated SVI" if any(
                 (source_values := values.get("kwargs_source", []))
@@ -808,15 +859,8 @@ class MultiBandModel:
         kwargs_by_band = self.prob_model.params2kwargs_by_band(initial)
         reference_band = self.observations.band_names[0]
         shared_lens = deepcopy(kwargs_by_band[reference_band]["kwargs_lens"])
-        mass_profiles = self.profiles.shared.lens_mass
-        if not isinstance(mass_profiles, (list, tuple)) and not hasattr(mass_profiles, "profiles"):
-            mass_profiles = [mass_profiles]
-        for index, profile in enumerate(mass_profiles):
-            for key in ("center_x", "center_y"):
-                shared_lens[index].pop(key, None)
-            for keys in profile.independent_parameters.values():
-                for key in keys:
-                    shared_lens[index].pop(key, None)
+        for index, key in self.prob_model.band_specific_lens_mass_parameters:
+            shared_lens[index].pop(key, None)
         kwargs_json_by_band, rows = {}, []
         for band in self.bands:
             name, directory = band["name"], root / band["name"]
@@ -843,7 +887,8 @@ class MultiBandModel:
         kwargs_path = root / "kwargs_init.json"
         with kwargs_path.open("w") as stream:
             json.dump(
-                {"kwargs_lens": shared_lens, "kwargs_by_band": kwargs_json_by_band},
+                {"kwargs_lens": shared_lens, "kwargs_by_band": kwargs_json_by_band,
+                 "joint_parameters": self._joint_photometry_parameters(initial)},
                 stream, indent=2, default=json_serializer,
             )
         figure_path = root / "initial_guess_model.png"
@@ -896,6 +941,8 @@ class MultiBandModel:
             raise ValueError("num_iterations_warmup must be a positive integer for source matching.")
         initial = dict(self.initial_parameters)
         for band_index, band in enumerate(self.bands):
+            if self.source_color_priors is not None and band_index > 0:
+                break
             source_index = next((
                 index for index, kind in enumerate(
                     band["type_list"].get("source_light_type_list", [])
@@ -1126,6 +1173,7 @@ class MultiBandModel:
             SimpleNamespace(likelihood_scale=self.likelihood_scale),
             fixed_lens_mass_by_band=fixed_mass,
             fixed_lens_light_by_band=fixed_light,
+            **self._chromatic_options(),
         )
         warmup = SamplerConfig.svi(
             max_iterations=num_iterations, random_seed=seed,

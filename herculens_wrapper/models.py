@@ -1002,6 +1002,7 @@ def create_prob_model(
     exposure_time=None,
     background_rms=None,
     background_rms_prior=None,
+    extra_model_kwargs=None,
 ):
     noise = Noise(
         nx=image_data.shape[0], ny=image_data.shape[0],
@@ -1250,7 +1251,11 @@ def create_prob_model(
 
             prior_source_light = []
             if fix_source_light and kwargs_source_light_fixed is not None:
-                prior_source_light = _kwargs_list_to_jax(kwargs_source_light_fixed)
+                fixed_source = (
+                    kwargs_source_light_fixed() if callable(kwargs_source_light_fixed)
+                    else kwargs_source_light_fixed
+                )
+                prior_source_light = _kwargs_list_to_jax(fixed_source)
             else:
                 pixelated_source_kwargs = None
                 if fixed_source_pixels is not None:
@@ -1459,6 +1464,8 @@ def create_prob_model(
             if len(prior_point_source) > 0:
                 model_params['kwargs_point_source'] = prior_point_source
 
+            if extra_model_kwargs is not None:
+                model_params.update(extra_model_kwargs())
             model_image = lens_image.model(**model_params)
             numpyro.deterministic('model_image', model_image)
             if background_rms_prior is not None:
@@ -1557,7 +1564,9 @@ def create_prob_model(
                     ),
                 )
 
-        def params2kwargs(self, params, kwargs_lens_override=None):
+            return prior_source_light
+
+        def params2kwargs(self, params, kwargs_lens_override=None, kwargs_source_override=None):
             """Convert constrained sites to lens-model kwargs.
 
             ``kwargs_lens_override`` is used by the multi-band diagnostic
@@ -1679,7 +1688,9 @@ def create_prob_model(
                 )
 
             kwargs_source = []
-            if fix_source_light and kwargs_source_light_fixed is not None:
+            if kwargs_source_override is not None:
+                kwargs_source = _kwargs_list_to_jax(kwargs_source_override)
+            elif fix_source_light and kwargs_source_light_fixed is not None:
                 kwargs_source = _kwargs_list_to_jax(kwargs_source_light_fixed)
             else:
                 pixelated_source_kwargs = None
@@ -2752,6 +2763,7 @@ class LensImageExtension(LensImage):
         k_lens_light=None,
         k_point_source=None,
         kwargs_psf=None,
+        kwargs_extinction=None,
     ):
         model = jnp.zeros((self.ImageNumerics.grid_class.num_grid_points,)).flatten()
         if source_add is True:
@@ -2763,6 +2775,13 @@ class LensImageExtension(LensImage):
             )
             if self._source_arc_mask_flat is not None and not self._rtu_grid_source:
                 source_model *= self._source_arc_mask_flat
+            if kwargs_extinction is not None:
+                from herculens_wrapper.api.extinction import bandpass_transmission
+
+                template, coefficients, weights = self.extinction_screen
+                source_model *= bandpass_transmission(
+                    kwargs_extinction['peak_av'], template, coefficients, weights,
+                )
             model += source_model
         if lens_light_add is True:
             model += self.lens_surface_brightness(
