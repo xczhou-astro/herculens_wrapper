@@ -1,10 +1,14 @@
+from io import BytesIO
+import pickle
+
 import jax
 import numpyro
 import numpyro.distributions as dist
 import pytest
 from numpyro.infer import MCMC, NUTS
 
-from herculens_wrapper.custom_gibbs import MultiHMCGibbs
+from herculens_wrapper.api._backend.custom_gibbs import MultiHMCGibbs, MultiHMCGibbsState
+from herculens_wrapper.api._backend.inference import _HMCCheckpointUnpickler
 
 
 def _model():
@@ -17,6 +21,19 @@ def _kernel():
         [NUTS(_model, max_tree_depth=3), NUTS(_model, max_tree_depth=3)],
         [["x"], ["y"]],
     )
+
+
+def test_checkpoint_loads_gibbs_state_from_old_module():
+    state = MultiHMCGibbsState({}, [], [], [], [], [], None)
+    checkpoint = pickle.dumps({"last_state": state}, protocol=0)
+    old_checkpoint = checkpoint.replace(
+        b"herculens_wrapper.api._backend.custom_gibbs\n",
+        b"herculens_wrapper.custom_gibbs\n",
+    )
+    assert old_checkpoint != checkpoint
+    restored = _HMCCheckpointUnpickler(BytesIO(old_checkpoint)).load()
+    assert type(restored["last_state"]) is MultiHMCGibbsState
+    assert restored["last_state"] == state
 
 
 def test_single_chain_interface_is_unchanged():

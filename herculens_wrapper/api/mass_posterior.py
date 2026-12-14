@@ -108,12 +108,12 @@ def _read_draws(archive, *, band, max_samples, seed):
 
 def _kwargs_draw(saved, definition, mass_types, draws, row):
     """Restore sampled sites, correlated parameters and dynamic stellar MGEs."""
-    from ..models import (
+    from ._backend.modeling import (
         _Q_PHI_MASS_PROFILES,
         _linkable_mass_parameters, _materialize_dynamic_stellar_mge,
         _materialize_mass_parameters, _normalize_link_spec, _resolve_link,
     )
-    from ..priors import is_distribution_prior
+    from ._backend.priors import is_distribution_prior
 
     bank, pending = {"lens": [], "lens_light": []}, set()
     lists = {"lens": "lens_mass_params_list", "lens_light": "lens_light_params_list"}
@@ -242,7 +242,7 @@ def summarize_hmc_lens(
     import astropy.units as u
     import jax
     from scipy.optimize import brentq
-    from ..profiles.registry import register_mass_profiles
+    from ._backend.profiles.registry import register_mass_profiles
     from herculens.MassModel.mass_model import MassModel
 
     jax.config.update("jax_enable_x64", True)

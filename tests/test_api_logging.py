@@ -152,7 +152,7 @@ def test_hmc_fits_source_uses_pixelwise_median_instead_of_parameter_pixels():
 
 def test_hmc_parametric_source_plane_is_median_of_rendered_draws(monkeypatch):
     import jax.numpy as jnp
-    from herculens_wrapper import samplers
+    from herculens_wrapper.api._backend import inference as samplers
 
     monkeypatch.setattr(samplers, "get_active_sample_sites", lambda _model: ["amp"])
 
@@ -184,8 +184,8 @@ def test_modeling_result_fits_writes_source_lens_light_and_psf(
 ):
     from astropy.io import fits
     from herculens_wrapper.api.samplers import FitResult
-    from herculens_wrapper import samplers as sampler_backend
-    from herculens_wrapper import utils, visualizations
+    from herculens_wrapper.api import metrics
+    from herculens_wrapper.api._backend import plotting as visualizations, storage as utils
 
     model = SimpleNamespace(
         definition=SimpleNamespace(as_dicts=lambda: (
@@ -215,7 +215,7 @@ def test_modeling_result_fits_writes_source_lens_light_and_psf(
         },
     )
     monkeypatch.setattr(utils, "kwargs_best_to_json_pixelated_npy", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(sampler_backend, "save_metrics", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(metrics, "_write_fit_metrics", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(visualizations, "generate_run_plots", lambda **_kwargs: None)
     result = FitResult(
         parameters={}, details={"guide": object()} if mode == "svi" else {},
@@ -252,8 +252,8 @@ def test_modeling_result_fits_writes_source_lens_light_and_psf(
 def test_recreate_model_plots_accepts_current_and_legacy_fits_names(
     tmp_path, monkeypatch, model_key,
 ):
-    from herculens_wrapper import visualizations
-    from herculens_wrapper.utils import save_named_arrays_fits
+    from herculens_wrapper.api._backend import plotting as visualizations
+    from herculens_wrapper.api._backend.storage import save_named_arrays_fits
 
     save_named_arrays_fits(tmp_path / "modeling_result.fits", {
         model_key: np.full((3, 3), 2.0),
@@ -271,7 +271,7 @@ def test_recreate_model_plots_accepts_current_and_legacy_fits_names(
 
 
 def test_ring_comparison_hides_bad_pixel_after_lens_light_subtraction(monkeypatch, tmp_path):
-    from herculens_wrapper import visualizations as plots
+    from herculens_wrapper.api._backend import plotting as plots
 
     image = np.ones((3, 3))
     image[1, 1] = 0.0  # likelihood_image replacement for a NaN input pixel
@@ -332,7 +332,7 @@ def test_hmc_component_diagnostics_stream_through_hdf5(tmp_path):
     """Exact component medians do not require retaining posterior draws in RAM."""
     import jax
     from numpyro import handlers
-    from herculens_wrapper.samplers import (
+    from herculens_wrapper.api._backend.inference import (
         _append_hmc_samples_hdf5,
         _stream_hmc_component_medians_hdf5,
     )
@@ -370,7 +370,7 @@ def test_init_restores_saved_likelihood_background_rms(tmp_path):
     """A profile-agnostic likelihood latent survives SVI-to-HMC handoff."""
     import json
     import jax.numpy as jnp
-    from herculens_wrapper.models import get_init_params
+    from herculens_wrapper.api._backend.modeling import get_init_params
 
     class _ProbabilityModel:
         def get_sample(self, _key):
@@ -394,7 +394,7 @@ def test_new_point_source_starts_at_supplied_image_positions(tmp_path):
     """Adding points to a no-point-source run uses the declared image centers."""
     import json
     import jax.numpy as jnp
-    from herculens_wrapper.models import get_init_params
+    from herculens_wrapper.api._backend.modeling import get_init_params
 
     class _ProbabilityModel:
         def get_sample(self, _key):
@@ -670,7 +670,7 @@ def test_mass_light_warm_start_leaves_source_and_point_source_new(tmp_path):
     """A no-point-source HMC must not supply the new source pixels."""
     import json
     import jax.numpy as jnp
-    from herculens_wrapper.models import get_init_params
+    from herculens_wrapper.api._backend.modeling import get_init_params
 
     class ProbabilityModel:
         def get_sample(self, _key):
@@ -973,11 +973,14 @@ def test_double_image_rejects_invalid_amplitude_prior(prior):
         model.prob_model.get_sample(jax.random.PRNGKey(42))
 
 
-def test_image_match_warmup_keeps_mass_light_and_copies_point_source(monkeypatch, tmp_path):
-    """Warmup updates Matérn and point-source sites before the full SVI."""
+def test_image_match_warmup_only_updates_pixelated_source(monkeypatch, tmp_path):
+    """Image matching holds the other components fixed during source warmup."""
     import json
-    import jax.numpy as jnp
     from types import SimpleNamespace
+    import jax.numpy as jnp
+    import numpyro
+    from numpyro.distributions import Normal
+    from numpyro.handlers import seed, trace
     import herculens_wrapper.api.session as session
 
     (tmp_path / "kwargs_result.json").write_text(json.dumps({}))
@@ -1002,11 +1005,13 @@ def test_image_match_warmup_keeps_mass_light_and_copies_point_source(monkeypatch
         recorded["restore_components"] = kwargs["restore_components"]
         return dict(initial)
 
-    def create_prob_model(*_args, **kwargs):
-        recorded["warmup_kwargs"] = kwargs
-        return object()
+    def prob_model():
+        for name, value in initial.items():
+            numpyro.sample(name, Normal(jnp.zeros_like(value), 1).to_event(value.ndim))
 
-    def run_svi(_prob_model, _image, _sampler, _initial, **_kwargs):
+    def run_svi(warmup_model, _image, _sampler, source_initial, **_kwargs):
+        recorded["source_sites"] = set(source_initial)
+        recorded["trace"] = trace(seed(warmup_model.model, rng_seed=0)).get_trace()
         return {
             "lens_theta_E_0": jnp.asarray(0.9),
             "lens_light_amp_0": jnp.asarray(20.0),
@@ -1020,7 +1025,7 @@ def test_image_match_warmup_keeps_mass_light_and_copies_point_source(monkeypatch
 
     monkeypatch.setattr(
         session, "_model_backend",
-        lambda: (None, create_prob_model, get_init_params, None),
+        lambda: (None, None, get_init_params, None),
     )
     monkeypatch.setattr(session, "_sampler_backend", lambda: (None, None, run_svi))
     model = SingleBandModel.__new__(SingleBandModel)
@@ -1031,10 +1036,7 @@ def test_image_match_warmup_keeps_mass_light_and_copies_point_source(monkeypatch
     model.definition = SimpleNamespace(
         as_dicts=lambda: (types, params), update_values=lambda _values: None,
     )
-    model.prob_model = SimpleNamespace(params2kwargs=lambda _values: {
-        "kwargs_lens": [{"theta_E": 0.4}],
-        "kwargs_lens_light": [{"amp": 10.0}],
-    })
+    model.prob_model = SimpleNamespace(model=prob_model)
     model.lens_image = object()
     model.data = SimpleNamespace(
         likelihood_image=np.zeros((2, 2)),
@@ -1050,17 +1052,18 @@ def test_image_match_warmup_keeps_mass_light_and_copies_point_source(monkeypatch
     )
 
     assert recorded["restore_components"] == ("lens_mass", "lens_light")
-    assert recorded["warmup_kwargs"]["fix_lens_mass"]
-    assert recorded["warmup_kwargs"]["fix_lens_light"]
-    assert recorded["warmup_kwargs"]["init_params_path"] is None
-    assert float(result["lens_theta_E_0"]) == 0.4
-    assert float(result["lens_light_amp_0"]) == 10.0
+    assert recorded["source_sites"] == {
+        "pixels_wn_source_grid", "n_source_grid", "rho_source_grid", "sigma_source_grid",
+    }
+    for name in initial.keys() - recorded["source_sites"]:
+        site = recorded["trace"][name]
+        assert site["is_observed"]
+        np.testing.assert_array_equal(site["value"], initial[name])
+        np.testing.assert_array_equal(result[name], initial[name])
     np.testing.assert_array_equal(result["pixels_wn_source_grid"], np.full((2, 2), 7.0))
     assert float(result["n_source_grid"][0]) == 8.0
     assert float(result["rho_source_grid"][0]) == 9.0
     assert float(result["sigma_source_grid"][0]) == 10.0
-    np.testing.assert_array_equal(result["ps_ra_0"], np.full(4, 0.02))
-    np.testing.assert_array_equal(result["ps_amp_0"], np.full(4, 6.0))
 
 
 def _mock_plot_lens_image():
@@ -1098,7 +1101,7 @@ def _mock_plot_geometry(monkeypatch, plots):
 
 @pytest.mark.parametrize("plot_scale", ["linear", "log"])
 def test_source_plane_shows_three_components_and_caustics(monkeypatch, tmp_path, plot_scale):
-    from herculens_wrapper import visualizations as plots
+    from herculens_wrapper.api._backend import plotting as plots
 
     _mock_plot_geometry(monkeypatch, plots)
     original_close = plots.plt.close
@@ -1131,7 +1134,7 @@ def test_source_plane_shows_three_components_and_caustics(monkeypatch, tmp_path,
 
 @pytest.mark.parametrize("use_override", [False, True])
 def test_composite_lensed_source_includes_point_flux(monkeypatch, tmp_path, use_override):
-    from herculens_wrapper import visualizations as plots
+    from herculens_wrapper.api._backend import plotting as plots
 
     _mock_plot_geometry(monkeypatch, plots)
     original_close = plots.plt.close
@@ -1165,7 +1168,7 @@ def test_composite_lensed_source_includes_point_flux(monkeypatch, tmp_path, use_
 
 @pytest.mark.parametrize("use_override", [False, True])
 def test_svi_run_comparison_lensed_source_includes_point_flux(monkeypatch, tmp_path, use_override):
-    from herculens_wrapper import visualizations as plots
+    from herculens_wrapper.api._backend import plotting as plots
 
     _mock_plot_geometry(monkeypatch, plots)
     original_close = plots.plt.close
@@ -1200,7 +1203,7 @@ def test_svi_run_comparison_lensed_source_includes_point_flux(monkeypatch, tmp_p
 
 
 def test_comparison_panels_hide_likelihood_excluded_pixels(monkeypatch, tmp_path):
-    from herculens_wrapper import visualizations as plots
+    from herculens_wrapper.api._backend import plotting as plots
 
     _mock_plot_geometry(monkeypatch, plots)
     original_close = plots.plt.close
@@ -1241,8 +1244,8 @@ def test_comparison_panels_hide_likelihood_excluded_pixels(monkeypatch, tmp_path
 
 
 def test_hmc_chain_comparison_passes_fit_mask_to_shared_panels(monkeypatch, tmp_path):
-    from herculens_wrapper import visualizations as plots
-    from herculens_wrapper import samplers as sampler_backend
+    from herculens_wrapper.api._backend import plotting as plots
+    from herculens_wrapper.api._backend import inference as sampler_backend
 
     captured = {}
     monkeypatch.setattr(
@@ -1281,7 +1284,7 @@ def test_hmc_chain_comparison_passes_fit_mask_to_shared_panels(monkeypatch, tmp_
 
 def test_stellar_nfw_einstein_radius_written_to_mass_json(monkeypatch, tmp_path):
     import json
-    from herculens_wrapper import visualizations as plots
+    from herculens_wrapper.api._backend import plotting as plots
 
     class Grid:
         num_pixel_axes = (101, 101)
@@ -1392,7 +1395,7 @@ def test_batch_point_source_rejects_invalid_declarations():
 def test_hmc_hdf5_multi_batch_chain_ordering(tmp_path):
     """Appending multiple MCMC batches preserves per-chain continuity when loaded."""
     import h5py
-    from herculens_wrapper.samplers import (
+    from herculens_wrapper.api._backend.inference import (
         _append_hmc_samples_hdf5,
         _load_hmc_plot_and_diagnostic_samples_hdf5,
         _load_hmc_samples_hdf5,

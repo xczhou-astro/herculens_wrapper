@@ -11,13 +11,13 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from ..priors import is_sampled_prior
+from ._backend.priors import is_sampled_prior
 
 from .collections import LensProfileCollection
 from .data import SingleBandData
 from .extinction import ExtinctionScreen
 from ._logging import RunContext, format_configuration, logged_model_run, logged_result_output
-from .models import ModelDefinition, count_physical_parameters, is_pixelated_latent_site
+from .models import count_physical_parameters, is_pixelated_latent_site
 from .samplers import SamplerConfig, _validate_hmc_batch_size
 
 
@@ -322,7 +322,7 @@ class MultiBandFitResult:
 
     def plot_mass_light_overlay(self, *, save_path: str | Path | None = None) -> Path:
         """Save a multi-row mass--light alignment diagnostic for all bands."""
-        from ..visualizations import plot_multiband_mass_light_overlay
+        from ._backend.plotting import plot_multiband_mass_light_overlay
 
         root = self.run_directory if save_path is None else Path(save_path).expanduser()
         if root is None:
@@ -344,8 +344,8 @@ class MultiBandFitResult:
     def output(self, save_path: str | Path | None = None, *, residual_vis_max: float = 0.0,
                include_corner: bool = True) -> dict[str, Any]:
         """Write wrapper-style per-band diagnostics and joint SVI products."""
-        from ..utils import json_serializer, kwargs_best_to_json_pixelated_npy, save_rtu_source_fits
-        from ..visualizations import generate_run_plots, plot_corner_traced_params, plot_loss_curve, plot_multiband_composite
+        from ._backend.storage import json_serializer, kwargs_best_to_json_pixelated_npy, save_rtu_source_fits
+        from ._backend.plotting import generate_run_plots, plot_corner_traced_params, plot_loss_curve, plot_multiband_composite
         target_path = self.run_directory if save_path is None else save_path
         if target_path is None:
             raise ValueError("save_path is required before this result has a run directory.")
@@ -448,7 +448,7 @@ class MultiBandFitResult:
         with (root / "kwargs_lens_shared.json").open("w") as stream:
             json.dump({"kwargs_lens": shared_lens}, stream, indent=2, default=json_serializer)
         with (root / "metrics.json").open("w") as stream: json.dump(metrics, stream, indent=2, default=json_serializer)
-        from ..utils import save_named_arrays_fits
+        from ._backend.storage import save_named_arrays_fits
         save_named_arrays_fits(root / "modeling_result.fits", arrays)
         if self.loss_history is not None:
             with (root / "svi_loss_history.json").open("w") as stream: json.dump({"loss_history": self.loss_history.tolist()}, stream)
@@ -623,8 +623,8 @@ class MultiBandModel:
         return format_configuration(self.configuration(sampler=sampler))
 
     def _build(self) -> None:
-        from ..models import create_lens_image, validate_param_list
-        from ..multiband import band_site_prefix, create_multiband_prob_model
+        from ._backend.modeling import create_lens_image, validate_param_list
+        from ._backend.joint_model import band_site_prefix, create_multiband_prob_model
         definitions = self.profiles.band_definitions(); bands = []
         shared_types = shared_params = None
         for index, (name, data) in enumerate(self.observations.items()):
@@ -729,8 +729,8 @@ class MultiBandModel:
         self.initialization_paths_by_band = {}
         mass_only_warm_start = init_lens_mass_path is not None
         if mass_only_warm_start:
-            from ..models import load_kwargs_init_json
-            from ..utils import resolve_init_run_dir
+            from ._backend.modeling import load_kwargs_init_json
+            from ._backend.storage import resolve_init_run_dir
 
             source_path = Path(resolve_init_run_dir(init_lens_mass_path)).expanduser()
             inherited = load_kwargs_init_json(source_path)
@@ -742,7 +742,7 @@ class MultiBandModel:
             self._apply_inherited_lens_mass_kwargs(kwargs_lens)
             print(f"[Init] Loaded mass-only warm start from {source_path}")
         if init_params_path is not None:
-            from ..utils import resolve_init_run_dir
+            from ._backend.storage import resolve_init_run_dir
 
             if isinstance(init_params_path, Mapping):
                 missing = set(self.observations.band_names) - set(init_params_path)
@@ -848,8 +848,8 @@ class MultiBandModel:
         explicitly.  :meth:`run` calls it automatically whenever ``save_path``
         is supplied, after all pixelated-source matching/warmup is complete.
         """
-        from ..utils import json_serializer, kwargs_best_to_json_pixelated_npy
-        from ..visualizations import plot_multiband_composite
+        from ._backend.storage import json_serializer, kwargs_best_to_json_pixelated_npy
+        from ._backend.plotting import plot_multiband_composite
 
         initial = self.initial_parameters if parameters is None else parameters
         if initial is None:
@@ -902,7 +902,7 @@ class MultiBandModel:
     def _apply_inherited_lens_mass_kwargs(self, kwargs_lens: list[Mapping[str, Any]]) -> None:
         """Restore only physical mass values, retaining all sites as free parameters."""
         import jax.numpy as jnp
-        from ..models import _mass_e1_e2_to_q_phi, _mass_phi_m_rad_to_deg
+        from ._backend.modeling import _mass_e1_e2_to_q_phi, _mass_phi_m_rad_to_deg
 
         initial = dict(self.initial_parameters)
         band_specific = self.prob_model.band_specific_lens_mass_parameters
@@ -936,7 +936,7 @@ class MultiBandModel:
         self, kwargs_by_band: Mapping[str, Any], *, seed: int, num_iterations: int,
     ) -> None:
         """Project each inherited analytic source onto its own pixel grid."""
-        from ..models import PowerSpectrum
+        from ._backend.modeling import PowerSpectrum
         if not isinstance(num_iterations, int) or num_iterations <= 0:
             raise ValueError("num_iterations_warmup must be a positive integer for source matching.")
         initial = dict(self.initial_parameters)
@@ -977,7 +977,7 @@ class MultiBandModel:
         num_iterations: int,
     ) -> None:
         """Map each band analytic/MGE lens-light fit to its pixelated GP start."""
-        from ..models import PowerSpectrum, _project_analytic_kwargs_to_pixel_lens_light
+        from ._backend.modeling import PowerSpectrum, _project_analytic_kwargs_to_pixel_lens_light
         import jax.numpy as jnp
 
         if not isinstance(num_iterations, int) or num_iterations <= 0:
@@ -1005,7 +1005,7 @@ class MultiBandModel:
                     file_path = self.initialization_path / band["name"] / saved["pixels_wn"]["file"]
                     if not file_path.is_file():
                         raise FileNotFoundError(f"Missing saved pixelated lens-light coefficients: {file_path}")
-                    from ..utils import load_array_file
+                    from ._backend.storage import load_array_file
                     initial[pixel_site] = jnp.asarray(load_array_file(file_path))
                     for key in ("n", "rho", "sigma"):
                         value = saved.get(f"{key}_lens_light_grid")
@@ -1042,7 +1042,7 @@ class MultiBandModel:
     ) -> None:
         """Map saved physical kwargs onto the joint NumPyro site names."""
         import jax.numpy as jnp
-        from ..models import _mass_e1_e2_to_q_phi, _mass_phi_m_rad_to_deg
+        from ._backend.modeling import _mass_e1_e2_to_q_phi, _mass_phi_m_rad_to_deg
 
         initial = dict(self.initial_parameters)
         for band in self.bands:
@@ -1139,7 +1139,7 @@ class MultiBandModel:
                             break
                     if pixel_path is None or not pixel_path.is_file():
                         raise FileNotFoundError(f"Missing saved pixelated source coefficients: {pixel_file}")
-                    from ..utils import load_array_file
+                    from ._backend.storage import load_array_file
                     initial[site] = jnp.asarray(load_array_file(pixel_path))
             if "likelihood_parameters" in inherited:
                 lp = inherited["likelihood_parameters"]
@@ -1157,8 +1157,8 @@ class MultiBandModel:
         num_iterations: int,
     ) -> None:
         """Fit only the pixelated source while inherited mass/light stay fixed."""
-        from ..multiband import create_multiband_prob_model
-        from ..samplers import run_svi
+        from ._backend.joint_model import create_multiband_prob_model
+        from ._backend.inference import run_svi
 
         if not isinstance(num_iterations, int) or num_iterations <= 0:
             raise ValueError("num_iterations_warmup must be a positive integer.")
@@ -1232,7 +1232,7 @@ class MultiBandModel:
             return MultiBandResultsCombination(results)
         if residual_vis_max < 0:
             raise ValueError("residual_vis_max must be non-negative.")
-        from ..samplers import run_hmc, run_svi
+        from ._backend.inference import run_hmc, run_svi
         if init_params is not None and (init_params_path is not None or init_lens_mass_path is not None):
             raise ValueError("Provide init_params or an initialization path, not both.")
         if init_params_path is not None and init_lens_mass_path is not None:
@@ -1330,8 +1330,8 @@ class MultiBandModel:
         hmc_batch_size: int = 32,
     ) -> None:
         """Save cumulative multiband diagnostics after one HMC batch."""
-        from ..samplers import save_hmc_diagnostics
-        from ..visualizations import plot_multiband_composite
+        from ._backend.inference import save_hmc_diagnostics
+        from ._backend.plotting import plot_multiband_composite
 
         directory = output / "diagnostics" / f"batch_{batch_index}"
         directory.mkdir(parents=True, exist_ok=True)
@@ -1545,7 +1545,7 @@ class MultiBandModel:
         *, batch_index: int, num_chains: int, residual_vis_max: float = 0.0,
     ) -> None:
         """Save a six-panel composite row for every HMC chain in one band."""
-        from ..visualizations import plot_multiband_composite
+        from ._backend.plotting import plot_multiband_composite
         first = np.asarray(next(iter(samples.values())))
         if first.shape[0] % num_chains:
             raise ValueError("HMC samples cannot be divided into the configured number of chains.")
@@ -1626,8 +1626,8 @@ class MultiBandResultsCombination:
         residual_vis_max: float = 0.0,
     ) -> dict[str, Path]:
         """Save metrics and a joint visual comparison for all repeated runs."""
-        from ..utils import json_serializer
-        from ..visualizations import plot_multiband_composite
+        from ._backend.storage import json_serializer
+        from ._backend.plotting import plot_multiband_composite
 
         directory = Path(save_path).expanduser()
         directory.mkdir(parents=True, exist_ok=True)

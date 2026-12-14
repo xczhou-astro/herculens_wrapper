@@ -3,6 +3,7 @@ from functools import wraps
 
 DEVICE_AXIS = "hmc_devices"
 LOCAL_CHAIN_AXIS = "hmc_local_chains"
+HMC_NUMPYRO_CHAIN_METHODS = frozenset({'auto', 'parallel', 'vectorized', 'sequential', 'hybrid'})
 
 
 class HybridChainMap:
@@ -57,3 +58,32 @@ class HybridChainMap:
             )
 
         return apply
+
+
+def resolve_chain_method_hmc_numpyro(args):
+    """
+    Choose NumPyro MCMC chain execution strategy.
+
+    ``auto`` (default):
+      - multiple JAX devices and num_chains > 1 -> ``parallel`` (pmap, 1 chain/GPU)
+      - single device and num_chains > 1 -> ``vectorized`` (vmap on one GPU)
+      - otherwise -> ``parallel``
+    """
+    method = str(getattr(args, 'chain_method_hmc_numpyro', 'auto')).strip().lower()
+    if method not in HMC_NUMPYRO_CHAIN_METHODS:
+        raise ValueError(
+            f"Unknown chain_method_hmc_numpyro {method!r}. "
+            f"Choose one of: {sorted(HMC_NUMPYRO_CHAIN_METHODS)}"
+        )
+
+    import jax
+
+    n_devices = jax.local_device_count()
+    n_chains = int(getattr(args, 'num_chains_hmc_numpyro', 1))
+    if method != 'auto':
+        return method
+    if n_chains > 1 and n_devices > 1:
+        return 'parallel'
+    if n_chains > 1:
+        return 'vectorized'
+    return 'parallel'

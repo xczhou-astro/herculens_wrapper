@@ -14,15 +14,15 @@ from .collections import LensProfileCollection
 from .data import SingleBandData
 from ._logging import RunContext, execution_metadata, format_configuration, logged_model_run
 from .models import ModelDefinition, count_physical_parameters
-from .samplers import FitResult, SamplerConfig, _validate_hmc_batch_size
+from .samplers import FitResult, SamplerConfig, SingleBandResultsCombination, _validate_hmc_batch_size
 from .visualization import PlotScale, _extent, _normalization
 
 def _model_backend():
-    from ..models import create_lens_image, create_prob_model, get_init_params, validate_param_list
+    from ._backend.modeling import create_lens_image, create_prob_model, get_init_params, validate_param_list
     return create_lens_image, create_prob_model, get_init_params, validate_param_list
 
 def _sampler_backend():
-    from ..samplers import run_hmc, run_optax, run_svi
+    from ._backend.inference import run_hmc, run_optax, run_svi
     return run_hmc, run_optax, run_svi
 
 
@@ -244,32 +244,6 @@ class SingleBandModel:
         self.result = None
         return parameters
 
-    def export_wrapper_config(
-        self,
-        path: str | Path,
-        sampler: SamplerConfig,
-        *,
-        save_path: str | Path,
-        n_runs: int = 1,
-        gpus: str | int | None = None,
-        init_params_path: str | Path | None = None,
-        residual_vis_max: float = 3.0,
-        wrapper_options: Mapping[str, Any] | None = None,
-    ) -> Path:
-        """Export this API declaration as a runnable legacy-wrapper config.
-
-        ``path`` may be ``config.py`` or a directory.  The model's data must
-        originate from :meth:`SingleBandData.from_fits`, because the wrapper
-        reads FITS paths rather than in-memory arrays.
-        """
-        from .config_export import export_wrapper_config
-
-        return export_wrapper_config(
-            self, path, sampler, save_path=save_path, n_runs=n_runs,
-            gpus=gpus, init_params_path=init_params_path,
-            residual_vis_max=residual_vis_max, wrapper_options=wrapper_options,
-        )
-
     def get_results(
         self,
         parameters: Mapping[str, Any] | None = None,
@@ -292,7 +266,7 @@ class SingleBandModel:
                 parameters = self.result.parameters
             else:
                 raise RuntimeError("Call load(), initialize(), or run() before get_results().")
-        from ..samplers import evaluate_parameter_components
+        from ._backend.inference import evaluate_parameter_components
 
         derived = evaluate_parameter_components(
             self.prob_model, parameters, rng_seed=random_seed,
@@ -341,7 +315,7 @@ class SingleBandModel:
                     "Recreate the original SingleBandModel before loading it."
                 )
 
-        from ..samplers import _load_hmc_samples_hdf5
+        from ._backend.inference import _load_hmc_samples_hdf5
         samples, sampler_health = _load_hmc_samples_hdf5(str(samples_path))
         if not samples:
             raise ValueError(f"The HMC posterior at {samples_path} contains no samples.")
@@ -407,23 +381,15 @@ class SingleBandModel:
             result = self.get_results(random_seed=random_seed)
         metrics = result.metrics(hmc_batch_size=hmc_batch_size)
         if write:
-            from ..samplers import save_metrics
-            from ..utils import fit_dof_and_reduced_chi2
+            from .metrics import _write_fit_metrics
 
             assert self.initialization_path is not None
-            save_metrics(
-                str(self.initialization_path), metrics["chi2_median"],
-                self.data.likelihood_image, self.num_sampling_parameters,
-                metrics["log_likelihood_median"], fit_dof_and_reduced_chi2,
-                num_params_free=metrics["n_free_parameters"],
-                num_params_physical=metrics["n_physical_parameters"],
-                mask_bool=self.data.likelihood_mask, metric_summary=metrics,
-            )
+            _write_fit_metrics(self.initialization_path, metrics, self.num_sampling_parameters)
         return metrics
 
     def _get_loaded_hmc_results(self, *, random_seed: int) -> FitResult:
         """Create posterior-median cached products from :meth:`load_hmc`."""
-        from ..samplers import (
+        from ._backend.inference import (
             evaluate_mcmc_component_medians,
             evaluate_mcmc_source_pixels_summary,
             get_active_sample_sites,
@@ -508,7 +474,7 @@ class SingleBandModel:
         """
         if self.initial_parameters is not None:
             return int(sum(np.asarray(value).size for value in self.initial_parameters.values()))
-        from ..priors import is_sampled_prior, sampled_prior_size
+        from ._backend.priors import is_sampled_prior, sampled_prior_size
         _, parameter_lists = self.definition.as_dicts()
         return sum(
             sampled_prior_size(prior)
@@ -526,7 +492,6 @@ class SingleBandModel:
 
         # Check redshifts
         mass_z_list = [getattr(p, "redshift", None) for p in mass_profiles]
-        lens_light_z_list = [getattr(p, "redshift", None) for p in lens_light_profiles]
         source_z_list = [getattr(p, "redshift", None) for p in source_light_profiles]
 
         explicit_mass_z = {z for z in mass_z_list if z is not None}
@@ -717,7 +682,7 @@ class SingleBandModel:
 
         _, _, get_init_params, _ = _model_backend()
         type_list, param_list = self.definition.as_dicts()
-        from ..utils import resolve_init_run_dir
+        from ._backend.storage import resolve_init_run_dir
         import jax.numpy as jnp
 
         for component, declaration in declarations.items():
@@ -794,7 +759,7 @@ class SingleBandModel:
         source_selected = restore_components is None or "source_light" in restore_components
         saved_source = []
         if self.initialization_path is not None and source_selected:
-            from ..models import load_kwargs_init_json
+            from ._backend.modeling import load_kwargs_init_json
             saved_source = load_kwargs_init_json(self.initialization_path).get("kwargs_source", [])
         if (len(saved_source) > source_index
                 and "pixels" in saved_source[source_index]):
@@ -809,7 +774,7 @@ class SingleBandModel:
                     "supply its result path and include source_light in components, "
                     "or use pixelated_init_match='image'."
                 )
-            from ..models import PowerSpectrum
+            from ._backend.modeling import PowerSpectrum
             pixelated_prior = param_list["source_light_params_list"][source_index].get("pixelated_prior", {})
             if pixelated_prior.get("prior_type", "matern") != "matern":
                 raise ValueError("Source matching currently requires the Matérn pixelated prior.")
@@ -931,7 +896,7 @@ class SingleBandModel:
         if requested_init_path is None:
             self.initialization_path = None
         else:
-            from ..utils import resolve_init_run_dir
+            from ._backend.storage import resolve_init_run_dir
             self.initialization_path = Path(resolve_init_run_dir(requested_init_path)).expanduser()
         if requested_init_path is None or uses_median_warm_start:
             import jax
@@ -963,7 +928,7 @@ class SingleBandModel:
                 if profile_type == "PIXELATED"
             ]
             if pixelated_lens_indices and not uses_median_warm_start:
-                from ..models import PowerSpectrum, load_kwargs_init_json
+                from ._backend.modeling import PowerSpectrum, load_kwargs_init_json
 
                 saved = load_kwargs_init_json(self.initialization_path)
                 saved_lens_light = saved.get("kwargs_lens_light", [])
@@ -1023,7 +988,7 @@ class SingleBandModel:
         destination = directory / "kwargs_init.json"
         if destination.is_file() and not overwrite:
             return destination
-        from ..utils import json_serializer, kwargs_best_to_json_pixelated_npy
+        from ._backend.storage import json_serializer, kwargs_best_to_json_pixelated_npy
         types, _ = self.definition.as_dicts()
         saved = kwargs_best_to_json_pixelated_npy(
             self.prob_model.params2kwargs(initial), str(directory), types,
@@ -1126,7 +1091,7 @@ class SingleBandModel:
                 f"No HMC checkpoint found at {output / 'hmc_checkpoint.pkl'}. "
                 "Use model.run(hmc, ...) to start a new chain."
             )
-        from ..samplers import _load_hmc_samples_hdf5
+        from ._backend.inference import _load_hmc_samples_hdf5
 
         samples_path = output / "hmc_samples.h5"
         if not samples_path.is_file():
@@ -1257,7 +1222,7 @@ class SingleBandModel:
             details["num_chains_hmc_numpyro"] = int(args.num_chains_hmc_numpyro)
             details["hmc_batch_size"] = args.hmc_batch_size
         else: raise ValueError(f"Unknown sampler {sampler.name!r}.")
-        from ..samplers import evaluate_parameter_components, kwargs_with_deterministics
+        from ._backend.inference import evaluate_parameter_components, kwargs_with_deterministics
         derived = dict(details.get("derived", {}))
         if sampler.name == "hmc":
             kwargs, deterministics = kwargs_with_deterministics(
@@ -1370,7 +1335,7 @@ class SingleBandModel:
             "warmup": int(num_iterations_warmup),
             "residual_vis_max": float(residual_vis_max),
         }
-        from .samplers import SingleBandResultsCombination, is_completed_svi_run
+        from .samplers import is_completed_svi_run
 
         pending = [run_id for run_id in range(n_runs)
                    if not is_completed_svi_run(directory / f"run_{run_id}")]
@@ -1491,7 +1456,7 @@ class SingleBandModel:
         on a symmetric linear scale so its amplitude stays interpretable.
         """
         import matplotlib.pyplot as plt
-        from ..visualizations import _mark_point_sources, _point_source_positions
+        from ._backend.plotting import _mark_point_sources, _point_source_positions
         if scale not in ("linear", "log"):
             raise ValueError("scale must be either 'linear' or 'log'.")
         if residual_vis_max < 0:
@@ -1522,7 +1487,7 @@ class SingleBandModel:
                 limit = limit if limit > 0 else 1.0
                 rendered = axis.imshow(image, origin="lower", cmap=cmap, extent=extent, vmin=-limit, vmax=limit)
             else:
-                rendered = axis.imshow(image, origin="lower", cmap=cmap, extent=extent, norm=_normalization(image, scale, signed=True))
+                rendered = axis.imshow(image, origin="lower", cmap=cmap, extent=extent, norm=_normalization(image, scale))
             if title in ("Data", "Normalized residual"):
                 if self.data.source_arc_mask is not None:
                     axis.contour(self.data.source_arc_mask, levels=[0.5], colors="lime", linewidths=1.0, extent=extent)
@@ -1571,7 +1536,7 @@ class SingleBandModel:
             raise ValueError("residual_vis_max must be non-negative.")
         if self.initial_parameters is None:
             self.initialize()
-        from ..visualizations import plot_source_plane
+        from ._backend.plotting import plot_source_plane
 
         if save_path is None:
             directory = Path(tempfile.mkdtemp(prefix="herculens_initial_source_"))
@@ -1603,7 +1568,7 @@ class SingleBandModel:
         """Inspect arc-mask rays on the initial source before starting inference."""
         if self.initial_parameters is None:
             self.initialize()
-        from ..visualizations import plot_source_plane_ray_tracing
+        from ._backend.plotting import plot_source_plane_ray_tracing
         target = Path(save_path).expanduser() if save_path is not None else Path(
             tempfile.mkdtemp(prefix="herculens_initial_rays_")
         )

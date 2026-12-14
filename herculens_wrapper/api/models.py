@@ -7,7 +7,7 @@ from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 
-from ..priors import is_distribution_prior
+from ._backend.priors import is_distribution_prior
 
 from .parameters import (
     LightProfile,
@@ -39,6 +39,22 @@ PARAM_KEYS = {
 # Backend-only metadata.  It never reaches Herculens: the model builder uses
 # it to materialize STELLAR_MGE's Gaussian arrays from sampled lens light.
 _STELLAR_LENS_LIGHT_INDICES = "_stellar_lens_light_indices"
+
+
+def _pixelated_kwargs_index(kwargs_source):
+    if kwargs_source is None:
+        return None
+    return next((
+        index for index, values in enumerate(kwargs_source)
+        if isinstance(values, Mapping) and "pixels" in values
+    ), None)
+
+
+def _pixelated_source_index(type_list, kwargs_source=None):
+    for index, profile_type in enumerate(type_list.get("source_light_type_list", [])):
+        if str(profile_type).upper() == "PIXELATED":
+            return index
+    return _pixelated_kwargs_index(kwargs_source)
 
 
 def is_pixelated_latent_site(name: str) -> bool:

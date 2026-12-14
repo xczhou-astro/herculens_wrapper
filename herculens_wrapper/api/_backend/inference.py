@@ -1,6 +1,5 @@
 """Herculens inference backends: point optimization and posterior sampling."""
 
-from numpyro.distributions import biject_to
 import json
 import os
 import pickle
@@ -18,6 +17,19 @@ import numpyro
 import numpyro.infer as infer
 import numpyro.infer.autoguide as autoguide
 from functools import partial
+
+from ..models import _pixelated_kwargs_index
+
+
+class _HMCCheckpointUnpickler(pickle.Unpickler):
+    """Load state from checkpoints created before the API package move."""
+
+    def find_class(self, module, name):
+        if (module, name) == ("herculens_wrapper.custom_gibbs", "MultiHMCGibbsState"):
+            from .custom_gibbs import MultiHMCGibbsState
+
+            return MultiHMCGibbsState
+        return super().find_class(module, name)
 
 
 def to_unconstrained(prob_model, params):
@@ -38,11 +50,6 @@ def to_constrained(prob_model, params):
     ``log_likelihood(..., constrained=True)``.
     """
     return prob_model.constrain(params)
-
-
-def init_params_unconstrained(prob_model, init_params):
-    """Alias for :func:`to_unconstrained` (backward compatibility)."""
-    return to_unconstrained(prob_model, init_params)
 
 
 def tree_median(tree):
@@ -86,25 +93,6 @@ def evaluate_model_deterministics(prob_model, params, rng_seed=0, active_sites=N
         for name, site in model_trace.items()
         if site["type"] == "deterministic"
     }
-
-
-def median_deterministics_from_samples(samples, active_sites=None):
-    """Median deterministic arrays stored in HMC samples."""
-    active_sites = set(active_sites or [])
-    deterministics = {}
-    for key, value in samples.items():
-        if key in active_sites:
-            continue
-        deterministics[key] = np.median(np.asarray(value), axis=0)
-    return deterministics
-
-
-def _pixelated_kwargs_index(kwargs_source):
-    """Locate a pixelated entry in a mixed source-light kwargs list."""
-    return next((
-        index for index, values in enumerate(kwargs_source or [])
-        if isinstance(values, dict) and 'pixels' in values
-    ), None)
 
 
 def kwargs_with_deterministics(prob_model, params, deterministics=None, rng_seed=0, active_sites=None):
@@ -402,17 +390,6 @@ def evaluate_mcmc_component_medians(
     return result
 
 
-def evaluate_mcmc_median_model_image(prob_model, samples, batch_size=32):
-    """
-    Evaluates model images for all MCMC samples using fast vectorized JAX vmap
-    and computes the pixel-by-pixel median across all samples.
-    """
-    res = evaluate_mcmc_component_medians(prob_model, samples, batch_size=batch_size)
-    return res['total']
-
-
-
-
 def _hmc_health_report(extra_fields, num_chains, max_tree_depth=10):
     """Summarize NUTS health fields collected by NumPyro MCMC."""
     if not extra_fields:
@@ -630,7 +607,7 @@ def save_hmc_diagnostics(
 
         # 2. Generate trace and density plots using arviz
         try:
-            axes = az.plot_trace_dist(
+            az.plot_trace_dist(
                 idata,
                 var_names=[arviz_names[k] for k in ordered_keys if k in arviz_names],
                 aes={'color': ['chain']},
@@ -649,20 +626,6 @@ def save_hmc_diagnostics(
         print(f"[warning] Failed to generate arviz diagnostics: {e}")
 
 
-def _sample_at_index(samples, idx, include_keys=None, exclude=('model_image',)):
-    if include_keys is not None:
-        include_keys = set(include_keys)
-    return {
-        k: np.asarray(v)[idx]
-        for k, v in samples.items()
-        if include_keys is None or k in include_keys
-        if k not in exclude
-    }
-
-
-
-
-
 def _save_hmc_pixels_wn_summary(
     samples,
     save_path,
@@ -676,7 +639,7 @@ def _save_hmc_pixels_wn_summary(
         return
     try:
         import matplotlib.pyplot as plt
-        from herculens_wrapper.utils import save_array_fits
+        from .storage import save_array_fits
 
         arr = np.asarray(samples[key])
         if arr.ndim < 2:
@@ -733,7 +696,7 @@ def evaluate_mcmc_source_pixels_summary(prob_model, samples, save_path, save_npy
         else:
             import jax
             import jax.numpy as jnp
-            from herculens_wrapper.models import PowerSpectrum
+            from .modeling import PowerSpectrum
 
             p_wn_arr = jnp.asarray(samples['pixels_wn_source_grid'], dtype=jnp.float64)
             n_arr = jnp.asarray(np.ravel(samples['n_source_grid']), dtype=jnp.float64)
@@ -786,7 +749,7 @@ def evaluate_mcmc_source_pixels_summary(prob_model, samples, save_path, save_npy
         upper_src = p84_src - median_src
 
         if save_npy and save_path is not None:
-            from herculens_wrapper.utils import append_array_fits, save_array_fits
+            from .storage import append_array_fits, save_array_fits
             source_path = os.path.join(save_path, 'kwargs_source_pixels.fits')
             # Keep all posterior source summaries together.  LOWER and UPPER
             # are the asymmetric 16th/84th-percentile offsets from PRIMARY,
@@ -873,7 +836,7 @@ def _build_hmc_chain_init_params(
         key: jnp.asarray(value, dtype=jnp.float64)
         for key, value in to_unconstrained(prob_model, init_params).items()
     }
-    from herculens_wrapper.utils import resolve_init_run_dir
+    from .storage import resolve_init_run_dir
 
     try:
         init_run = resolve_init_run_dir(init_params_path)
@@ -1055,80 +1018,6 @@ def _build_hmc_chain_init_params(
     }
 
 
-def save_metrics(
-    save_path, chi2, image_data, num_params, log_likelihood,
-    fit_dof_and_reduced_chi2, num_params_free=None, num_params_physical=None,
-    mask_bool=None, source_pixel_scale=None, metric_summary=None,
-):
-    """Save legacy metrics, or an explicit API median/max-likelihood summary."""
-    if metric_summary is not None:
-        metrics = {
-            'BIC_PHYSICAL_MEDIAN': metric_summary['bic_physical_median'],
-            'BIC_PHYSICAL_MAX_LOGLIKE': metric_summary['bic_physical_max_loglike'],
-            'CHI2_MEDIAN': metric_summary['chi2_median'],
-            'CHI2_MAX_LOGLIKE': metric_summary['chi2_max_loglike'],
-            'CHI2_PER_DATA_PIXEL_MEDIAN': metric_summary['chi2_median'] / metric_summary['n_data_pixels'],
-            'CHI2_PER_DATA_PIXEL_MAX_LOGLIKE': (
-                None if metric_summary['chi2_max_loglike'] is None
-                else metric_summary['chi2_max_loglike'] / metric_summary['n_data_pixels']
-            ),
-            'REDUCED_CHI2_MEDIAN': metric_summary['reduced_chi2_median'],
-            'REDUCED_CHI2_MAX_LOGLIKE': metric_summary['reduced_chi2_max_loglike'],
-            'N_DATA_PIXELS': metric_summary['n_data_pixels'],
-            'N_PARAMS_FITTED': int(num_params),
-            'N_PARAMS_FREE': metric_summary['n_free_parameters'],
-            'N_PARAMS_PHYSICAL': metric_summary['n_physical_parameters'],
-            'CHI2_DOF': metric_summary['degrees_of_freedom'],
-            'LOG_LIKELIHOOD_MEDIAN': metric_summary['log_likelihood_median'],
-            'MAX_LOG_LIKELIHOOD': metric_summary['max_log_likelihood'],
-            'MAX_LOGLIKE_SAMPLE_INDEX': metric_summary['max_loglike_sample_index'],
-        }
-        for name in ("median_metric_basis", "max_loglike_metric_basis", "likelihood_scale"):
-            if name in metric_summary:
-                metrics[name.upper()] = metric_summary[name]
-        if source_pixel_scale is not None:
-            metrics['SOURCE_PIXEL_SCALE'] = float(source_pixel_scale)
-        with open(os.path.join(save_path, 'metrics.json'), 'w') as f:
-            json.dump(metrics, f, indent=4)
-        return metrics
-    if num_params_free is None:
-        num_params_free = num_params
-    if num_params_physical is None:
-        num_params_physical = num_params_free
-    reduced_chi2, n_pix, n_fit_free, dof = fit_dof_and_reduced_chi2(chi2, image_data, num_params_physical, mask_bool=mask_bool)
-    bic_physical = num_params_physical * np.log(n_pix) - 2 * log_likelihood
-    metrics = {
-        'BIC_PHYSICAL_MEDIAN': float(bic_physical),
-        'BIC_PHYSICAL_MAX_LOGLIKE': None,
-        'CHI2_MEDIAN': float(chi2),
-        'CHI2_MAX_LOGLIKE': None,
-        'CHI2_PER_DATA_PIXEL_MEDIAN': float(chi2 / n_pix),
-        'CHI2_PER_DATA_PIXEL_MAX_LOGLIKE': None,
-        'REDUCED_CHI2_MEDIAN': float(reduced_chi2),
-        'REDUCED_CHI2_MAX_LOGLIKE': None,
-        'CHI2_DOF': int(dof),
-        'N_DATA_PIXELS': int(n_pix),
-        'N_PARAMS_FITTED': int(num_params),
-        'N_PARAMS_FREE': int(num_params_free),
-        'N_PARAMS_PHYSICAL': int(num_params_physical),
-        'LOG_LIKELIHOOD_MEDIAN': float(log_likelihood),
-        'MAX_LOG_LIKELIHOOD': None,
-        'MAX_LOGLIKE_SAMPLE_INDEX': None,
-    }
-    if source_pixel_scale is not None:
-        metrics['SOURCE_PIXEL_SCALE'] = float(source_pixel_scale)
-        
-    with open(os.path.join(save_path, 'metrics.json'), 'w') as f:
-        json.dump(metrics, f, indent=4)
-    print(
-        f'Reduced chi^2 (median): {reduced_chi2:.4f} '
-        f'(chi^2={chi2:.2f}, dof={dof}, p={num_params_free}), '
-        f'chi^2/N_pix={chi2 / n_pix:.4f}'
-    )
-    print(f'BIC_physical (median): {bic_physical:.2f}, log-likelihood (median): {log_likelihood:.2f}')
-    return metrics
-
-
 def run_svi(
     prob_model,
     image_data,
@@ -1198,7 +1087,7 @@ def run_svi(
     
     print(f"[svi] Running NumPyro SVI (max_iterations={max_iterations}, loss={loss_kind}, num_particles={num_particles})...")
     if return_best:
-        from herculens_wrapper.svi_initialization import run_svi_best
+        from .svi_initialization import run_svi_best
         result = run_svi_best(
             svi, jax.random.PRNGKey(args.random_seed), max_iterations,
             init_params=init_params,
@@ -1270,11 +1159,6 @@ def run_optax(prob_model, args, init_params):
         'logL': float(logL),
         'runtime': runtime
     }
-
-
-def pixelated_stage_init_from_parametric(params):
-    allowed_prefixes = ('lens_', 'lens_light_', 'ps_', 'RMS')
-    return {k: v for k, v in params.items() if k.startswith(allowed_prefixes)}
 
 
 HMC_SAMPLES_HDF5_FILENAME = 'hmc_samples.h5'
@@ -1349,7 +1233,7 @@ def _infer_hmc_hdf5_batch_draws(path, handle, total_rows):
         if os.path.isfile(ckpt_candidate):
             try:
                 with open(ckpt_candidate, 'rb') as stream:
-                    ckpt = pickle.load(stream)
+                    ckpt = _HMCCheckpointUnpickler(stream).load()
                 value = ckpt.get('checkpoint_interval')
                 if value is not None and int(value) > 0:
                     checkpoint_interval = int(value)
@@ -1744,7 +1628,7 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
             return {}
         return _concatenate_batches(all_fields, num_chains)
 
-    from herculens_wrapper.custom_gibbs import MultiHMCGibbs
+    from .custom_gibbs import MultiHMCGibbs
     from numpyro.handlers import trace, seed
     
     # Trace the model to find active latent sample sites
@@ -1763,35 +1647,6 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
     # print(init_params)
 
     # debug
-    # from herculens_wrapper.models import PowerSpectrum
-    # ny, nx = 50, 50
-    # k_grid = PowerSpectrum.K_grid((ny, nx))
-    # k_values = k_grid.k
-
-    # pixels_wn = init_params['pixels_wn_source_grid']
-    # n = init_params['n_source_grid']
-    # rho = init_params['rho_source_grid']
-    # sigma = init_params['sigma_source_grid']
-
-    # params = {
-    #     'pixels_wn_source_grid': jnp.asarray(pixels_wn),
-    #     'n_source_grid': jnp.asarray(n),
-    #     'rho_source_grid': jnp.asarray(rho),
-    #     'sigma_source_grid': jnp.asarray(sigma),
-    # }
-    # # 4. Generate the final physical pixels_source_grid
-    # pixels_source_grid = PowerSpectrum.pixels_from_params(
-    #     params,
-    #     param_name='source_grid',
-    #     k_values=k_values,
-    #     positive=True,   # Softplus positivity constraint (standard in SVI/HMC)
-    #     k_zero=0.0       # k_zero value used in prior (normally 0.0)
-    # )
-    # import matplotlib.pyplot as plt
-    # plt.imshow(pixels_source_grid, cmap='twilight')
-    # plt.savefig('debug.png')
-
-
     # Band-scoped sites are named ``F150W/site_name``.  Classify them
     # from their local name while retaining the full name for NumPyro.
     def local_site_name(name):
@@ -1848,12 +1703,12 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
             "parameters are fixed or linked."
         )
 
-    from herculens_wrapper.utils import resolve_chain_method_hmc_numpyro
+    from .hmc_chains import resolve_chain_method_hmc_numpyro
     requested_num_chains = int(getattr(args, 'num_chains_hmc_numpyro', 1))
     requested_chain_method = resolve_chain_method_hmc_numpyro(args)
     chain_transform = requested_chain_method
     if requested_chain_method == 'hybrid':
-        from herculens_wrapper.hmc_chains import HybridChainMap
+        from .hmc_chains import HybridChainMap
         chain_transform = HybridChainMap(
             requested_num_chains, int(getattr(args, 'chains_per_device_hmc_numpyro', 1)),
         )
@@ -1988,7 +1843,7 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
         print(f"[hmc] Found existing checkpoint at {checkpoint_path}. Attempting to resume...")
         try:
             with open(checkpoint_path, 'rb') as f:
-                ckpt = pickle.load(f)
+                ckpt = _HMCCheckpointUnpickler(f).load()
             saved_num_chains = ckpt.get('num_chains')
             saved_interval = ckpt.get('checkpoint_interval')
             if saved_num_chains is not None and int(saved_num_chains) != num_chains:
@@ -2130,7 +1985,7 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
         progress_context = nullcontext()
         batch_kernel = outer_kernel
         if requested_chain_method == 'hybrid' and log_interval:
-            from herculens_wrapper.hmc_progress import HMCTextProgress, ProgressLoggingKernel
+            from .hmc_progress import HMCTextProgress, ProgressLoggingKernel
             progress_context = HMCTextProgress(
                 num_devices=chain_transform.num_devices,
                 warmup=num_warmup if last_state is None else 0,
@@ -2288,7 +2143,7 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
             )
             temp_comp_medians = plot_params = diagnostic_samples = None
             diagnostic_health = temp_kwargs = None
-            from herculens_wrapper.visualizations import plot_composite_2x3_panel
+            from .plotting import plot_composite_2x3_panel
             img_data = getattr(prob_model, 'image_data', None)
             ns_map = getattr(prob_model, 'noise_map', None)
             l_image = getattr(prob_model, 'lens_image', None)
@@ -2320,7 +2175,7 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
                                 valid &= np.asarray(fit_mask, dtype=bool)
                             res = (np.asarray(temp_comp_medians['total'])[valid] - np.asarray(img_data)[valid]) / np.asarray(ns_map)[valid]
                             chi2 = float(np.sum(res ** 2))
-                            from herculens_wrapper.api.models import count_physical_parameters
+                            from ..models import count_physical_parameters
                             n_phys = count_physical_parameters(plot_params) if plot_params else 0
                             dof = int(np.sum(valid)) - n_phys
                             if dof <= 0:

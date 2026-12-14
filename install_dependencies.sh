@@ -145,8 +145,7 @@ WRAPPER_DIR = SCRIPT_DIR.parents[1] / "herculens_wrapper"  # or direct absolute 
 if WRAPPER_DIR.is_dir() and str(WRAPPER_DIR) not in sys.path:
     sys.path.insert(0, str(WRAPPER_DIR))
 
-# Now import herculens_wrapper
-import herculens_wrapper
+# Import the public API
 from herculens_wrapper.api import (
     SingleBandData,
     SingleBandModel,

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import subprocess
 from typing import Any, Mapping
 
 import numpy as np
+
+from .models import _pixelated_kwargs_index
 
 
 _PROFILE_PARAMETERS = {
@@ -18,11 +22,27 @@ _PROFILE_PARAMETERS = {
 }
 
 
+def detect_gpus() -> str:
+    """List visible GPU IDs without initializing the JAX backend."""
+    configured = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if configured is not None:
+        return "" if configured.strip() == "-1" else configured.strip()
+    try:
+        completed = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return ""
+    return ",".join(
+        line.strip() for line in completed.stdout.splitlines() if line.strip()
+    )
+
+
 def _pixelated_source_kwargs(kwargs):
-    return next((
-        values for values in kwargs.get("kwargs_source", [])
-        if isinstance(values, Mapping) and "pixels" in values
-    ), {})
+    sources = kwargs.get("kwargs_source", [])
+    index = _pixelated_kwargs_index(sources)
+    return {} if index is None else sources[index]
 
 
 def _analytic_source_kwargs(kwargs, parameter_names):
@@ -50,7 +70,6 @@ def _source_geometry(source_path: Path, source_grid_scale: float | None):
 
     with fits.open(source_path, memmap=False) as hdul:
         pixels = np.asarray(hdul[0].data, dtype=float)
-        header = hdul[0].header
         if "X_CORNERS" in hdul and "Y_CORNERS" in hdul:
             xcorn, ycorn = np.asarray(hdul["X_CORNERS"].data), np.asarray(hdul["Y_CORNERS"].data)
             x = 0.25 * (xcorn[:-1, :-1] + xcorn[1:, :-1] + xcorn[:-1, 1:] + xcorn[1:, 1:])
@@ -202,7 +221,7 @@ def _fit_analytic_source_image(
 
 def _reconstruct_source_draws(samples: Mapping[str, Any], indices: np.ndarray, fallback: Mapping[str, Any]) -> np.ndarray:
     """Reconstruct physical source pixels for selected HMC draws."""
-    from herculens_wrapper.models import PowerSpectrum
+    from ._backend.modeling import PowerSpectrum
 
     required = "pixels_wn_source_grid"
     if required not in samples:
@@ -324,7 +343,7 @@ def plot_pixelated_source_reconstruction(
                 zorder=5,
             )
         if point_source_positions is not None:
-            from ..visualizations import _mark_point_sources
+            from ._backend.plotting import _mark_point_sources
             translated = {
                 "source": [
                     (np.asarray(x) - coordinate_center[0], np.asarray(y) - coordinate_center[1])
@@ -608,7 +627,7 @@ def fit_analytic_pixelated_source(
     per-draw geometry: every draw ray-traces the source-arc mask through its
     own lens mass before fitting.  This is the recommended API path.
     """
-    from herculens_wrapper.samplers import _load_hmc_samples_hdf5
+    from ._backend.inference import _load_hmc_samples_hdf5
 
     profile = str(profile).upper()
     if profile not in _PROFILE_PARAMETERS:

@@ -16,11 +16,12 @@ except ImportError:
 
 from herculens.Util import model_util
 
-from herculens_wrapper.utils import (
-    fit_dof_and_reduced_chi2,
+from ..metrics import fit_dof_and_reduced_chi2
+from ..models import _pixelated_kwargs_index
+from ..visualization import _extent, _log_normalization
+from .storage import (
     json_serializer,
     kwargs_best_to_json_pixelated_npy,
-    pytree_flat_param_labels,
 )
 
 
@@ -35,10 +36,8 @@ _MATERN_HYPERPARAMETER_SITES = frozenset({
 
 def _pixelated_source_entry(kwargs):
     values = kwargs.get('kwargs_source', []) if isinstance(kwargs, dict) else []
-    return next((
-        (index, source) for index, source in enumerate(values)
-        if isinstance(source, dict) and 'pixels' in source
-    ), (None, None))
+    index = _pixelated_kwargs_index(values)
+    return (None, None) if index is None else (index, values[index])
 
 
 def _is_matern_hyperparameter(name):
@@ -110,20 +109,10 @@ def _mark_point_sources(axis, positions, plane, *, legend=False):
 
 def _norm_from_plot_scale(plot_scale, arr):
     ps = (plot_scale or 'linear').strip().lower()
-    if ps in ('linear', 'lin'):
-        return None, 'linear'
     if ps in ('log', 'log10'):
-        a = np.asarray(arr, dtype=float)
-        pos = a[np.isfinite(a) & (a > 0)]
-        if pos.size == 0:
-            return None, 'linear'
-        vmin = float(np.percentile(pos, 1.0))
-        vmax = float(np.percentile(pos, 99.0))
-        if not np.isfinite(vmin) or not np.isfinite(vmax):
-            return None, 'linear'
-        vmax = max(vmax, vmin * 10.0)
-        vmin = max(vmin, vmax * 1e-3)
-        return LogNorm(vmin=vmin, vmax=vmax), 'log'
+        norm = _log_normalization(arr)
+        if norm is not None:
+            return norm, 'log'
     return None, 'linear'
 
 
@@ -152,15 +141,6 @@ def _filter_caustics(caustics):
             rms = np.sqrt(np.mean(dx**2 + dy**2))
         sizes.append(rms)
     return [caustics[np.argmin(sizes)]]
-
-
-def _image_extent(ny, nx, pixel_scale):
-    x_center = nx // 2
-    y_center = ny // 2
-    return [
-        -x_center * pixel_scale, (nx - x_center - 1) * pixel_scale,
-        -y_center * pixel_scale, (ny - y_center - 1) * pixel_scale,
-    ]
 
 
 def _parametric_source_plane_grid(lens_image, kwargs_lens, ny, nx, pixel_scale):
@@ -210,7 +190,7 @@ def _parametric_source_plane_grid(lens_image, kwargs_lens, ny, nx, pixel_scale):
             f'source-plane extent from the source-arc mask ({error}); '
             'using the image-plane extent.'
         )
-        extent = _image_extent(ny, nx, pixel_scale)
+        extent = _extent((ny, nx), pixel_scale)
         x_src = np.linspace(extent[0], extent[1], nx)
         y_src = np.linspace(extent[2], extent[3], ny)
         xx_src, yy_src = np.meshgrid(x_src, y_src)
@@ -225,7 +205,7 @@ def display(plot_data, titles, pixel_scale, savefilename=None, plot_scale='linea
         axes = [axes]
     for i in range(num):
         ny, nx = plot_data[i].shape
-        extent = _image_extent(ny, nx, pixel_scale)
+        extent = _extent((ny, nx), pixel_scale)
         if plot_scale == 'log' and i < 2:
             norm, cbar_label = _norm_from_plot_scale('log', plot_data[i])
         else:
@@ -261,146 +241,6 @@ def display(plot_data, titles, pixel_scale, savefilename=None, plot_scale='linea
     plt.close()
 
 
-def plot_input_data(
-    image_data,
-    noise_map,
-    psf_data,
-    pixel_scale,
-    save_path=None,
-    point_source_type_list=None,
-    point_source_params_list=None,
-    source_arc_mask=None,
-    # background_subtract_corner=0,
-    # background_subtract_which_corner='bottom_left',
-    background_offset=0.0,
-    bad_pixel_mask=None,
-    output_basename='input_data',
-    contaminate_mask=None,
-):
-    ny, nx = image_data.shape
-    extent = _image_extent(ny, nx, pixel_scale)
-    psf_ny, psf_nx = psf_data.shape
-    psf_extent = _image_extent(psf_ny, psf_nx, pixel_scale)
-    image_data = np.asarray(image_data)
-    noise_map = np.asarray(noise_map)
-    psf_data = np.asarray(psf_data)
-    snr = np.divide(
-        image_data,
-        noise_map,
-        out=np.zeros_like(image_data, dtype=float),
-        where=np.isfinite(noise_map) & (noise_map > 0),
-    )
-    finite_snr = np.abs(snr[np.isfinite(snr)])
-    snr_limit = float(np.percentile(finite_snr, 99.5)) if finite_snr.size else 1.0
-    snr_limit = max(snr_limit, 1.0)
-
-    title_suffix = f" (bkg offset: {background_offset:.4f})" if background_offset != 0.0 else ""
-
-    point_sources = []
-    if point_source_type_list is not None and point_source_params_list is not None:
-        n_ps = sum(1 for t in point_source_type_list if t == 'IMAGE_POSITIONS')
-        colors = _point_source_colors(n_ps)
-        k = 0
-        for t, ps in zip(point_source_type_list, point_source_params_list):
-            if t != 'IMAGE_POSITIONS':
-                continue
-            ras = np.atleast_1d(np.asarray(ps.get('ra', []), dtype=float))
-            decs = np.atleast_1d(np.asarray(ps.get('dec', []), dtype=float))
-            if ras.size and decs.size:
-                point_sources.append((ras, decs, colors[k], f'PS {k + 1}'))
-                k += 1
-
-    def _annotate_image_axis(axis):
-        if source_arc_mask is not None:
-            axis.contour(
-                np.asarray(source_arc_mask), levels=[0.5], colors='lime',
-                extent=extent, linewidths=1.0,
-            )
-        if bad_pixel_mask is not None:
-            axis.contour(
-                np.asarray(bad_pixel_mask), levels=[0.5], colors='red',
-                extent=extent, linewidths=1.0,
-            )
-        if contaminate_mask is not None:
-            axis.contour(
-                np.asarray(contaminate_mask), levels=[0.5], colors='orange',
-                extent=extent, linewidths=1.2, linestyles='--',
-            )
-        for ras, decs, color, label in point_sources:
-            axis.scatter(
-                ras, decs, s=40, marker='o', facecolors='none',
-                edgecolors=color, linewidths=1.5, label=label,
-            )
-        if point_sources:
-            axis.legend(loc='best', fontsize=8)
-
-    def _save_input_figure(filename, log_scale):
-        fig, axes = plt.subplots(2, 2, figsize=(12, 10))
-
-        image_norm, _ = _norm_from_plot_scale('log', image_data) if log_scale else (None, 'linear')
-        image = axes[0, 0].imshow(
-            image_data, origin='lower', cmap='twilight', extent=extent, norm=image_norm,
-        )
-        _annotate_image_axis(axes[0, 0])
-        axes[0, 0].set_title(f"Image data{' (log)' if log_scale else ''}{title_suffix}")
-        fig.colorbar(image, ax=axes[0, 0], label=f"Pixel flux{' (log scale)' if log_scale else ''}")
-
-        noise_norm, _ = _norm_from_plot_scale('log', noise_map) if log_scale else (None, 'linear')
-        noise = axes[0, 1].imshow(
-            noise_map, origin='lower', cmap='twilight', extent=extent, norm=noise_norm,
-        )
-        axes[0, 1].set_title(f"Noise map{' (log)' if log_scale else ''}")
-        fig.colorbar(noise, ax=axes[0, 1], label=f"Pixel-flux uncertainty{' (log scale)' if log_scale else ''}")
-
-        snr_norm = (
-            SymLogNorm(linthresh=1.0, linscale=1.0, vmin=-snr_limit, vmax=snr_limit, base=10)
-            if log_scale else None
-        )
-        snr_image = axes[1, 0].imshow(
-            snr, origin='lower', cmap='bwr', extent=extent, norm=snr_norm,
-            vmin=None if log_scale else -snr_limit,
-            vmax=None if log_scale else snr_limit,
-        )
-        if source_arc_mask is not None:
-            axes[1, 0].contour(
-                np.asarray(source_arc_mask), levels=[0.5], colors='lime',
-                extent=extent, linewidths=1.0,
-            )
-        if bad_pixel_mask is not None:
-            axes[1, 0].contour(
-                np.asarray(bad_pixel_mask), levels=[0.5], colors='red',
-                extent=extent, linewidths=1.0,
-            )
-        if contaminate_mask is not None:
-            axes[1, 0].contour(
-                np.asarray(contaminate_mask), levels=[0.5], colors='orange',
-                extent=extent, linewidths=1.2, linestyles='--',
-            )
-        axes[1, 0].set_title(f"Signal-to-noise{' (symlog)' if log_scale else ''}")
-        fig.colorbar(
-            snr_image, ax=axes[1, 0],
-            label='Signal-to-noise (symmetric log scale)' if log_scale else 'Signal-to-noise',
-        )
-
-        psf_norm, _ = _norm_from_plot_scale('log', psf_data) if log_scale else (None, 'linear')
-        psf = axes[1, 1].imshow(
-            psf_data, origin='lower', cmap='twilight', extent=psf_extent, norm=psf_norm,
-        )
-        axes[1, 1].set_title(f"PSF kernel{' (log)' if log_scale else ''}")
-        fig.colorbar(psf, ax=axes[1, 1], label=f"Normalized PSF pixel value{' (log scale)' if log_scale else ''}")
-
-        for axis in axes.ravel():
-            axis.set_xlabel('arcsec')
-            axis.set_ylabel('arcsec')
-        fig.tight_layout()
-        if save_path is not None:
-            fig.savefig(os.path.join(save_path, filename), dpi=200, bbox_inches='tight')
-        plt.close(fig)
-
-    _save_input_figure(f'{output_basename}_linear.png', log_scale=False)
-    _save_input_figure(f'{output_basename}_log.png', log_scale=True)
-
-
 def plot_image_plane(
     lens_image, kwargs_result, pixel_scale, image_data, noise_map, save_path,
     residual_vis_max=0.0, output_filename='image_plane.png',
@@ -411,7 +251,7 @@ def plot_image_plane(
     reduced_chi2=None,
 ):
     ny, nx = image_data.shape
-    extent = _image_extent(ny, nx, pixel_scale)
+    extent = _extent((ny, nx), pixel_scale)
 
     mask = getattr(lens_image, 'source_arc_mask', None)
     if mask is not None:
@@ -633,6 +473,50 @@ def plot_source_plane_ray_tracing(
     return output
 
 
+def _trace_outer_mask_contour(lens_image, kwargs_lens, mask):
+    """Ray-trace the largest contour of an image-plane source mask."""
+    mask = np.asarray(mask, dtype=bool)
+    if not np.any(mask) or np.all(mask):
+        return []
+    pixel_coordinates = getattr(getattr(lens_image, 'Grid', None), 'pixel_coordinates', None)
+    if pixel_coordinates is None:
+        return []
+
+    img_x, img_y = map(np.asarray, pixel_coordinates)
+    if img_x.ndim == img_y.ndim == 1:
+        img_x, img_y = np.meshgrid(img_x, img_y)
+    figure, axis = plt.subplots()
+    try:
+        contour = axis.contour(img_x, img_y, mask.astype(float), levels=[0.5])
+        segments = contour.allsegs[0] if getattr(contour, 'allsegs', ()) else []
+    finally:
+        plt.close(figure)
+
+    def area(segment):
+        if len(segment) < 3:
+            return 0.0
+        x, y = segment.T
+        return 0.5 * np.abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
+
+    outer = max(segments, key=area, default=())
+    if len(outer) == 0:
+        return []
+    beta_x, beta_y = lens_image.MassModel.ray_shooting(outer[:, 0], outer[:, 1], kwargs_lens)
+    return [(np.asarray(beta_x), np.asarray(beta_y))]
+
+
+def _inside_mapped_contours(x, y, shape, contours):
+    from matplotlib.path import Path
+
+    inside = np.zeros(shape, dtype=bool)
+    points = np.column_stack((x.ravel(), y.ravel()))
+    for beta_x, beta_y in contours:
+        vertices = np.column_stack((beta_x, beta_y))
+        if len(vertices) >= 3:
+            inside |= Path(vertices).contains_points(points).reshape(shape)
+    return inside
+
+
 def plot_source_plane(
     lens_image,
     kwargs_result,
@@ -724,37 +608,9 @@ def plot_source_plane(
     mapped_ring_contours = []
     if ring_mask is not None and not is_rtu:
         try:
-            mask_arr = np.asarray(ring_mask).astype(bool)
-            if np.any(mask_arr) and not np.all(mask_arr):
-                if hasattr(lens_image, 'Grid') and hasattr(lens_image.Grid, 'pixel_coordinates'):
-                    img_x, img_y = lens_image.Grid.pixel_coordinates
-                    img_x = np.asarray(img_x)
-                    img_y = np.asarray(img_y)
-                    if img_x.ndim == 1 and img_y.ndim == 1:
-                        img_x, img_y = np.meshgrid(img_x, img_y)
-
-                    fig_dummy, ax_dummy = plt.subplots()
-                    cs = ax_dummy.contour(img_x, img_y, mask_arr.astype(float), levels=[0.5])
-                    segments = cs.allsegs[0] if (hasattr(cs, 'allsegs') and len(cs.allsegs) > 0) else []
-                    plt.close(fig_dummy)
-
-                    if len(segments) > 0:
-                        def _seg_area(seg):
-                            if len(seg) < 3:
-                                return 0.0
-                            x_s, y_s = seg[:, 0], seg[:, 1]
-                            return 0.5 * np.abs(np.dot(x_s, np.roll(y_s, 1)) - np.dot(y_s, np.roll(x_s, 1)))
-                        outer_seg = max(segments, key=_seg_area)
-                        segments = [outer_seg]
-
-                    kwargs_lens = kwargs_result.get('kwargs_lens', None)
-                    for seg in segments:
-                        if len(seg) > 0:
-                            x_b_img, y_b_img = seg[:, 0], seg[:, 1]
-                            beta_x_b, beta_y_b = lens_image.MassModel.ray_shooting(
-                                x_b_img, y_b_img, kwargs_lens
-                            )
-                            mapped_ring_contours.append((np.asarray(beta_x_b), np.asarray(beta_y_b)))
+            mapped_ring_contours = _trace_outer_mask_contour(
+                lens_image, kwargs_result.get('kwargs_lens'), ring_mask,
+            )
         except Exception as e:
             print(f'[plot_source_plane] Could not compute mapped ring boundary: {e}')
 
@@ -762,17 +618,12 @@ def plot_source_plane(
     inside_mask = None
     if mapped_ring_contours:
         try:
-            from matplotlib.path import Path
-            inside_mask = np.zeros(source_for_plot.shape, dtype=bool)
             xx_grid, yy_grid = xx, yy
             if xx_grid.ndim == 1 and yy_grid.ndim == 1:
                 xx_grid, yy_grid = np.meshgrid(xx_grid, yy_grid)
-            points = np.column_stack((xx_grid.ravel(), yy_grid.ravel()))
-            for beta_x_b, beta_y_b in mapped_ring_contours:
-                polygon_vertices = np.column_stack((beta_x_b, beta_y_b))
-                if len(polygon_vertices) >= 3:
-                    path = Path(polygon_vertices)
-                    inside_mask |= path.contains_points(points).reshape(source_for_plot.shape)
+            inside_mask = _inside_mapped_contours(
+                xx_grid, yy_grid, source_for_plot.shape, mapped_ring_contours,
+            )
             source_for_plot = np.where(inside_mask, source_for_plot, 0.0)
         except Exception as e:
             print(f'[plot_source_plane] Warning: could not apply ring contour mask to source plane: {e}')
@@ -911,7 +762,7 @@ def plot_composite_2x3_panel(
     reduced_chi2=None,
 ):
     ny, nx = image_data.shape
-    extent_img = _image_extent(ny, nx, pixel_scale)
+    extent_img = _extent((ny, nx), pixel_scale)
     point_positions = _point_source_positions(lens_image, kwargs_result)
 
     mask = source_arc_mask
@@ -1018,37 +869,9 @@ def plot_composite_2x3_panel(
     mapped_ring_contours = []
     if mask is not None and not is_rtu:
         try:
-            mask_arr = np.asarray(mask).astype(bool)
-            if np.any(mask_arr) and not np.all(mask_arr):
-                if hasattr(lens_image, 'Grid') and hasattr(lens_image.Grid, 'pixel_coordinates'):
-                    img_x, img_y = lens_image.Grid.pixel_coordinates
-                    img_x = np.asarray(img_x)
-                    img_y = np.asarray(img_y)
-                    if img_x.ndim == 1 and img_y.ndim == 1:
-                        img_x, img_y = np.meshgrid(img_x, img_y)
-
-                    fig_dummy, ax_dummy = plt.subplots()
-                    cs = ax_dummy.contour(img_x, img_y, mask_arr.astype(float), levels=[0.5])
-                    segments = cs.allsegs[0] if (hasattr(cs, 'allsegs') and len(cs.allsegs) > 0) else []
-                    plt.close(fig_dummy)
-
-                    if len(segments) > 0:
-                        def _seg_area(seg):
-                            if len(seg) < 3:
-                                return 0.0
-                            x_s, y_s = seg[:, 0], seg[:, 1]
-                            return 0.5 * np.abs(np.dot(x_s, np.roll(y_s, 1)) - np.dot(y_s, np.roll(x_s, 1)))
-                        outer_seg = max(segments, key=_seg_area)
-                        segments = [outer_seg]
-
-                    kwargs_lens = kwargs_result.get('kwargs_lens', None)
-                    for seg in segments:
-                        if len(seg) > 0:
-                            x_b_img, y_b_img = seg[:, 0], seg[:, 1]
-                            beta_x_b, beta_y_b = lens_image.MassModel.ray_shooting(
-                                x_b_img, y_b_img, kwargs_lens
-                            )
-                            mapped_ring_contours.append((np.asarray(beta_x_b), np.asarray(beta_y_b)))
+            mapped_ring_contours = _trace_outer_mask_contour(
+                lens_image, kwargs_result.get('kwargs_lens'), mask,
+            )
         except Exception:
             pass
 
@@ -1058,8 +881,6 @@ def plot_composite_2x3_panel(
     yy_src_grid = None
     if mapped_ring_contours:
         try:
-            from matplotlib.path import Path
-            inside_mask = np.zeros(source_for_plot.shape, dtype=bool)
             
             # Construct coordinate grid xx_src, yy_src if not already computed
             if is_pixelated:
@@ -1071,14 +892,9 @@ def plot_composite_2x3_panel(
                 xx_src_grid, yy_src_grid = np.meshgrid(x_centers, y_centers)
             else:
                 xx_src_grid, yy_src_grid = xx_src, yy_src
-                
-            points = np.column_stack((xx_src_grid.ravel(), yy_src_grid.ravel()))
-            for beta_x_b, beta_y_b in mapped_ring_contours:
-                polygon_vertices = np.column_stack((beta_x_b, beta_y_b))
-                if len(polygon_vertices) >= 3:
-                    path = Path(polygon_vertices)
-                    inside_mask |= path.contains_points(points).reshape(source_for_plot.shape)
-            
+            inside_mask = _inside_mapped_contours(
+                xx_src_grid, yy_src_grid, source_for_plot.shape, mapped_ring_contours,
+            )
             source_for_plot = np.where(inside_mask, source_for_plot, 0.0)
         except Exception as e:
             print(f'[plot_composite_2x3_panel] Warning: could not apply ring contour mask to source plane: {e}')
@@ -1201,7 +1017,7 @@ def plot_multiband_composite(
         image_data = np.asarray(band['image_data'])
         noise_map = np.asarray(band['noise_map'])
         pixel_scale = float(band['pixel_scale'])
-        extent_img = _image_extent(*image_data.shape, pixel_scale)
+        extent_img = _extent(image_data.shape, pixel_scale)
         image_mask = getattr(lens_image, 'source_arc_mask', None)
         if image_mask is not None:
             image_mask = np.asarray(image_mask)
@@ -1441,7 +1257,7 @@ def plot_hmc_chain_comparison(
     hmc_batch_size=32,
 ):
     """Plot one six-panel posterior-median reconstruction row per HMC chain."""
-    from herculens_wrapper.samplers import (
+    from .inference import (
         evaluate_mcmc_component_medians,
         evaluate_mcmc_source_pixels_summary,
     )
@@ -1531,65 +1347,14 @@ def plot_hmc_chain_comparison(
     )
 
 
-def plot_multiband_source_reconstructions(band_results, save_path, output_filename):
-    """Plot one initial or final pixelated source reconstruction per band."""
-    def has_pixels(band):
-        _, source = _pixelated_source_entry(band['kwargs_result'])
-        return source is not None and source.get('pixels') is not None
-
-    pixelated_bands = [band for band in band_results if has_pixels(band)]
-    if not pixelated_bands:
-        return
-
-    figure, axes = plt.subplots(len(pixelated_bands), 1, figsize=(6, 5 * len(pixelated_bands)), squeeze=False)
-    for row, band in enumerate(pixelated_bands):
-        lens_image = band['lens_image']
-        kwargs_result = band['kwargs_result']
-        point_positions = _point_source_positions(lens_image, kwargs_result)
-        _, pixelated_source = _pixelated_source_entry(kwargs_result)
-        source_pixels = np.asarray(pixelated_source['pixels'])
-        is_rtu = bool(getattr(lens_image, '_rtu_grid_source', False))
-        rtu_x = rtu_y = None
-        if is_rtu:
-            rtu_x, rtu_y = lens_image.get_rtu_source_plane_grid(kwargs_result.get('kwargs_lens'))
-            rtu_x, rtu_y = np.asarray(rtu_x), np.asarray(rtu_y)
-            extent = [float(rtu_x.min()), float(rtu_x.max()), float(rtu_y.min()), float(rtu_y.max())]
-        elif getattr(lens_image, '_src_adaptive_grid', False) and hasattr(lens_image, 'get_source_coordinates'):
-            _, _, extent = lens_image.get_source_coordinates(
-                kwargs_result.get('kwargs_lens'), npix_src=source_pixels.shape[0],
-                source_grid_scale=getattr(lens_image, '_source_grid_scale', 1.0),
-            )
-            extent = list(np.asarray(extent))
-        else:
-            extent = list(lens_image.SourceModel.pixel_grid.extent)
-
-        axis = axes[row, 0]
-        image = (
-            axis.pcolormesh(rtu_x, rtu_y, source_pixels, shading='flat', cmap='twilight')
-            if is_rtu else axis.imshow(source_pixels, origin='lower', extent=extent, cmap='twilight')
-        )
-        _mark_point_sources(axis, point_positions, 'source', legend=True)
-        try:
-            _, caustics = model_util.critical_lines_caustics(
-                lens_image, kwargs_result['kwargs_lens'], supersampling=5,
-            )
-            caustics = _filter_caustics(caustics)
-            for caustic_x, caustic_y in caustics:
-                axis.plot(caustic_x, caustic_y, color='lime', lw=1.0)
-        except Exception:
-            pass
-        axis.set_xlim(extent[0], extent[1])
-        axis.set_ylim(extent[2], extent[3])
-        axis.set_title(f"{band['name']} Initial Source Reconstruction")
-        axis.set_xlabel('arcsec')
-        axis.set_ylabel('arcsec')
-        figure.colorbar(image, ax=axis, label='Pixel flux')
-
-    figure.tight_layout()
-    output_path = os.path.join(save_path, output_filename)
-    figure.savefig(output_path, dpi=300, bbox_inches='tight')
-    plt.close(figure)
-    print(f'[plots] {output_path}')
+def _lens_light_image(lens_image, kwargs_result, shape, override):
+    if override is not None:
+        return override
+    if 'kwargs_lens_light' not in kwargs_result:
+        return np.zeros(shape)
+    return lens_image.model(
+        **kwargs_result, lens_light_add=True, source_add=False, point_source_add=False,
+    )
 
 
 def plot_lens_light_subtracted_image(
@@ -1600,21 +1365,16 @@ def plot_lens_light_subtracted_image(
     reduced_chi2=None,
 ):
     ny, nx = image_data.shape
-    extent = _image_extent(ny, nx, pixel_scale)
+    extent = _extent((ny, nx), pixel_scale)
     point_positions = _point_source_positions(lens_image, kwargs_result)
 
     mask = getattr(lens_image, 'source_arc_mask', None)
     if mask is not None:
         mask = np.asarray(mask)
 
-    if model_lens_light_override is not None:
-        model_lens_light = model_lens_light_override
-    elif 'kwargs_lens_light' in kwargs_result:
-        model_lens_light = lens_image.model(
-            **kwargs_result, lens_light_add=True, source_add=False, point_source_add=False,
-        )
-    else:
-        model_lens_light = np.zeros((ny, nx))
+    model_lens_light = _lens_light_image(
+        lens_image, kwargs_result, image_data.shape, model_lens_light_override,
+    )
 
     subtracted = _hide_excluded_pixels(image_data - model_lens_light, fit_mask_bool)
     displayed_data = _hide_excluded_pixels(image_data, fit_mask_bool)
@@ -1734,24 +1494,16 @@ def plot_ring_model_comparison(
     reduced_chi2=None,
 ):
     ny, nx = image_data.shape
-    extent = _image_extent(ny, nx, pixel_scale)
+    extent = _extent((ny, nx), pixel_scale)
     point_positions = _point_source_positions(lens_image, kwargs_result)
 
     mask = getattr(lens_image, 'source_arc_mask', None)
     if mask is not None:
         mask = np.asarray(mask)
 
-    if model_lens_light_override is not None:
-        model_lens_light = model_lens_light_override
-    elif 'kwargs_lens_light' in kwargs_result:
-        model_lens_light = lens_image.model(
-            **kwargs_result,
-            lens_light_add=True,
-            source_add=False,
-            point_source_add=False,
-        )
-    else:
-        model_lens_light = np.zeros((ny, nx))
+    model_lens_light = _lens_light_image(
+        lens_image, kwargs_result, image_data.shape, model_lens_light_override,
+    )
 
     if model_no_lens_light_override is not None:
         model_no_lens_light = model_no_lens_light_override
@@ -2090,88 +1842,6 @@ def display_init(
             print(f'[plots] initial_source_plane.png skipped: {e}')
 
 
-def plot_corner_emcee(
-    flat_samples,
-    prob_model,
-    init_params,
-    save_path,
-    max_samples=15_000,
-    exclude_sites=('source_pixels',),
-    param_list=None,
-):
-    if corner is None:
-        print('[plots] corner package not installed; skipping corner_emcee.png')
-        return
-
-    from herculens_wrapper.samplers import to_unconstrained
-    from jax.flatten_util import ravel_pytree
-
-    init_u = to_unconstrained(prob_model, init_params)
-    flat_ref, _ = ravel_pytree(init_u)
-    labels = pytree_flat_param_labels(init_u)
-
-    exclude_sites = set(exclude_sites)
-    mge_excludes = _get_mge_exclude_list(labels)
-    if mge_excludes:
-        print(f"[plots] MGE detected, excluding from emcee corner plot: {sorted(list(mge_excludes))}")
-        exclude_sites.update(mge_excludes)
-
-    desired_order = _get_param_order(param_list)
-    if desired_order:
-        label_to_index = {lab: idx for idx, lab in enumerate(labels)}
-        ordered_indices = []
-        for name in desired_order:
-            if name in label_to_index:
-                ordered_indices.append(label_to_index[name])
-            else:
-                for lab, idx in label_to_index.items():
-                    if lab.startswith(f'{name}['):
-                        ordered_indices.append(idx)
-        seen_indices = set(ordered_indices)
-        for idx in range(len(labels)):
-            if idx not in seen_indices:
-                ordered_indices.append(idx)
-        labels = [labels[idx] for idx in ordered_indices]
-        X_orig = np.asarray(flat_samples, dtype=np.float64)
-        cols_all = []
-        for idx in ordered_indices:
-            if idx < X_orig.shape[1]:
-                cols_all.append(X_orig[:, idx])
-        X = np.column_stack(cols_all) if cols_all else X_orig
-    else:
-        X = np.asarray(flat_samples, dtype=np.float64)
-
-    cols = []
-    sel_labels = []
-    for i, lab in enumerate(labels):
-        if _is_matern_hyperparameter(lab):
-            continue
-        if any(lab == ex or lab.startswith(f'{ex}[') for ex in exclude_sites):
-            continue
-        if i >= X.shape[1]:
-            break
-        cols.append(X[:, i])
-        sel_labels.append(lab)
-
-    if len(cols) < 2:
-        print(f'[plots] emcee corner skipped: need >= 2 scalar params (got {len(cols)}).')
-        return
-
-    data = np.column_stack(cols)
-    n = data.shape[0]
-    if n > max_samples:
-        rng = np.random.default_rng(42)
-        data = data[rng.choice(n, size=max_samples, replace=False)]
-
-    fig = corner.corner(
-        data, labels=sel_labels, show_titles=True, title_fmt='.3f', quantiles=[0.16, 0.5, 0.84],
-    )
-    out = os.path.join(save_path, 'corner_emcee.png')
-    fig.savefig(out, dpi=150, bbox_inches='tight')
-    plt.close(fig)
-    print(f'[plots] Saved {out}')
-
-
 def _plain_mass_parameter(value):
     """Convert JAX/NumPy mass parameters into JSON-safe Python values."""
     array = np.asarray(value)
@@ -2268,11 +1938,6 @@ def _effective_einstein_radius(lens_image, kwargs_lens, profile_types, *, supers
     else:
         result['reason'] = 'No closed tangential critical curve enclosing the reference centre lies fully inside the image grid.'
     return result
-
-
-def _stellar_nfw_einstein_radius(lens_image, kwargs_lens, profile_types, *, supersampling=5):
-    """Compatibility entry point for the generalized total-model calculation."""
-    return _effective_einstein_radius(lens_image, kwargs_lens, profile_types, supersampling=supersampling)
 
 
 def lens_mass_ellipticity_summary(lens_image, kwargs_result, *, include_einstein_radius=True):
@@ -2571,78 +2236,6 @@ def save_lens_mass_ellipticity_summary(
     return summary
 
 
-def _mass_ellipticity_annotation(summary):
-    profiles = summary.get('profiles', [])
-    if not profiles:
-        return None
-
-    lines = ['Human-readable lens-mass parameters:']
-    has_multipole = False
-    has_elliptical_multipole = False
-    for profile in profiles:
-        label = f"{profile['profile']}[{profile['index']}]"
-        converted = profile['converted_parameters']
-        if 'ellipticity' in converted:
-            q = converted['axis_ratio_q']
-            q_text = 'q undefined' if q is None else f'q={q:.3f}'
-            lines.append(
-                f"{label}: e={converted['ellipticity']:.3f}, {q_text}, "
-                f"PA={converted['PA_deg']:.2f} deg"
-            )
-        elif 'gamma_ext' in converted:
-            lines.append(
-                f"{label}: gamma_ext={converted['gamma_ext']:.4g}, "
-                f"PA={converted['PA_deg']:.2f} deg"
-            )
-        elif profile['profile'].upper() == 'ELL_MPPL_OFFSET' and 'a_m_arcsec' in converted:
-            has_elliptical_multipole = True
-            fraction_text = (
-                f", a_m_frac={converted['a_m_frac']:.4g}"
-                if 'a_m_frac' in converted else ''
-            )
-            lines.append(
-                f"{label}: m={profile['original_parameters']['m']}, "
-                f"a_m={converted['a_m_arcsec']:.4g} arcsec{fraction_text}, "
-                f"delta_varphi_m={converted['delta_varphi_m_deg']:.2f} deg, "
-                f"phi_ref={converted['phi_ref_deg']:.2f} deg, "
-                f"q={converted['axis_ratio_q']:.3f} (SIE)"
-            )
-        elif profile['profile'].upper() in {'ELL_MPPL', 'EPL_M1M3M4'} and 'a_m_arcsec' in converted:
-            has_elliptical_multipole = True
-            fraction_text = (
-                f", a_m_frac={converted['a_m_frac']:.4g}"
-                if 'a_m_frac' in converted else ''
-            )
-            lines.append(
-                f"{label}: m={profile['original_parameters']['m']}, "
-                f"a_m={converted['a_m_arcsec']:.4g} arcsec{fraction_text}, "
-                f"varphi_m={converted['varphi_m_deg']:.2f} deg, "
-                f"phi_ref={converted['phi_ref_deg']:.2f} deg, "
-                f"q={converted['axis_ratio_q']:.3f}"
-            )
-        else:
-            amplitude_key = next((key for key in converted if key.startswith('a_') and '(A_M' in key), None)
-            if amplitude_key is None:
-                continue
-            has_multipole = True
-            phase_text = ('undefined' if converted[amplitude_key] == 0
-                          else f"{converted['phi_m_deg']:.2f} deg")
-            lines.append(
-                f"{label}: {amplitude_key}={converted[amplitude_key]:.4g}, "
-                f"phi_m={phase_text} (period {converted['orientation_period_deg']:.1f} deg)"
-            )
-    if len(lines) == 1:
-        return None
-    if has_multipole:
-        lines.append('MPPL: a_m is perturbation strength; phi_m is CCW orientation from +x.')
-    if has_elliptical_multipole:
-        lines.append(
-            'ELL_MPPL_OFFSET: delta_varphi_m is an eccentric anomaly relative to the SIE '
-            'reference ellipse major axis; phi_ref is its CCW polar PA from +x.'
-        )
-    return '\n'.join(lines)
-
-
 def _maps_from_hessian(f_xx, f_yy, f_xy):
     """Return convergence and standalone magnification from Hessian terms."""
     f_xx, f_yy, f_xy = (np.asarray(value) for value in (f_xx, f_yy, f_xy))
@@ -2662,10 +2255,10 @@ def _joint_epl_multipole_rows(x, y, profile_type, kwargs):
     isolated term, whereas convergence is additive term by term.
     """
     from herculens.MassModel.Profiles.epl import EPL
-    from herculens_wrapper.profiles.jaxtronomy_multipole import (
+    from .profiles.jaxtronomy_multipole import (
         EllipticalMultipole,
     )
-    from herculens_wrapper.profiles.multipole import EPLM1M3M4, EPLM3M4
+    from .profiles.multipole import EPLM1M3M4, EPLM3M4
 
     normalized_type = str(profile_type).upper()
     if normalized_type == 'EPL_MULTIPOLE_M1M3M4_ELL':
@@ -3027,7 +2620,7 @@ def plot_mass_and_convergence(lens_image, kwargs_result, pixel_scale, save_path,
     center_x = float(primary_mass.get('center_x', 0.0))
     center_y = float(primary_mass.get('center_y', 0.0))
     radius_map = np.hypot(np.asarray(x_grid_img) - center_x, np.asarray(y_grid_img) - center_y)
-    extent = _image_extent(ny, nx, pixel_scale)
+    extent = _extent((ny, nx), pixel_scale)
     fig, axes = plt.subplots(len(rows), 3, figsize=(18, max(5.0, 4.4 * len(rows))), squeeze=False)
     einstein = lens_mass_summary.get('einstein_radius') or _effective_einstein_radius(
         lens_image, kwargs_lens, profile_types,
@@ -3146,7 +2739,7 @@ def generate_run_plots(
 
     if mcmc_component_medians is None and mcmc_samples is not None and prob_model is not None:
         try:
-            from herculens_wrapper.samplers import evaluate_mcmc_component_medians
+            from .inference import evaluate_mcmc_component_medians
             print("[plots] Evaluating pixel-by-pixel median model component images across MCMC samples...")
             mcmc_component_medians = evaluate_mcmc_component_medians(
                 prob_model, mcmc_samples, batch_size=hmc_batch_size,
@@ -3419,7 +3012,7 @@ def recreate_best_fit_plots_for_run(run_dir):
         return False
         
     try:
-        from herculens_wrapper.utils import load_named_arrays_fits
+        from .storage import load_named_arrays_fits
         data = load_named_arrays_fits(fits_path)
     except Exception as e:
         print(f"Error loading {fits_path}: {e}")

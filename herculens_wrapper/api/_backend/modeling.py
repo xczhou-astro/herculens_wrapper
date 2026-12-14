@@ -44,11 +44,8 @@ from herculens.MassModel.mass_model import MassModel
 from herculens.MassModel.mass_model_multiplane import MPMassModel
 from herculens.PointSourceModel.point_source_model import PointSourceModel
 
-from herculens_wrapper.profiles import register_mass_profiles
-from herculens_wrapper.priors import is_distribution_prior, is_sampled_prior
-
-# Register wrapper-local mass profiles before any LensImage builds a MassModel.
-register_mass_profiles()
+from ..data import create_pixel_grids
+from .priors import is_distribution_prior, is_sampled_prior
 
 # Monkey patch LightModel.surface_brightness to clean extra keys from kwargs_list (kwargs_source)
 _original_surface_brightness = LightModel.surface_brightness
@@ -423,7 +420,7 @@ class PowerSpectrum:
         )
         svi = infer.SVI(power_init_model, guide, optax.adabelief(learning_rate=scheduler), infer.TraceMeanField_ELBO())
         if return_best:
-            from herculens_wrapper.svi_initialization import run_svi_best
+            from .svi_initialization import run_svi_best
             result = run_svi_best(
                 svi, jax.random.PRNGKey(seed), max_iterations, image,
                 progress_bar=progress_bar,
@@ -996,7 +993,6 @@ def create_prob_model(
     sample_wavelets=False,
     init_params_path=None,
     args=None,
-    additional_observations=None,
     param_overrides=None,
     likelihood_mask=None,
     exposure_time=None,
@@ -1063,7 +1059,7 @@ def create_prob_model(
                     npy_name = ks[pixelated_source_index]['pixels'].get('file')
                     npy_path = os.path.join(init_dir, npy_name)
                     ks0 = dict(ks[pixelated_source_index])
-                    from herculens_wrapper.utils import load_array_file
+                    from .storage import load_array_file
                     ks0['pixels'] = load_array_file(npy_path)
                     if 'pixels_wn' in ks0 and isinstance(ks0['pixels_wn'], dict) and ks0['pixels_wn'].get('_format') in {'pixelated_pixels_fits', 'pixelated_pixels_npy'}:
                         npy_wn_name = ks0['pixels_wn'].get('file')
@@ -1500,30 +1496,6 @@ def create_prob_model(
                     likelihood_dist.to_event(2),
                     obs=data,
                 )
-            # Same-band multi-data mode: one set of physical lens/source
-            # parameters, evaluated with each observation's own PSF and noise.
-            for observation_index, observation in enumerate(additional_observations or [], start=1):
-                observation_lens_image = observation['lens_image']
-                observation_model_image = observation_lens_image.model(**model_params)
-                numpyro.deterministic(
-                    f'model_image_data_{observation_index}', observation_model_image,
-                )
-                observation_std = jnp.sqrt(
-                    observation_lens_image.Noise.C_D_model(observation_model_image)
-                )
-                observation_scale = float(observation.get('likelihood_scale', l_scale))
-                observation_dist = dist.Normal(observation_model_image, observation_std)
-                observation_mask = observation.get('likelihood_mask')
-                if observation_mask is not None:
-                    observation_dist = observation_dist.mask(
-                        jnp.asarray(observation_mask, dtype=bool)
-                    )
-                with numpyro.handlers.scale(scale=observation_scale):
-                    numpyro.sample(
-                        f'obs_data_{observation_index}',
-                        observation_dist.to_event(2),
-                        obs=jnp.asarray(observation['image_data']),
-                    )
             hyperparams = []
             if has_pixelated_source:
                 if prior_type == 'wavelet_penalty':
@@ -1851,7 +1823,7 @@ def create_prob_model(
 
 
 def load_kwargs_init_json(init_params_path):
-    from herculens_wrapper.utils import resolve_project_path, resolve_init_run_dir
+    from .storage import resolve_project_path, resolve_init_run_dir
 
     if init_params_path is None:
         raise ValueError("init_params_path is required.")
@@ -1877,7 +1849,7 @@ def load_kwargs_init_json(init_params_path):
                 filename = stub.get('file')
                 if not filename:
                     raise ValueError(f"Pixelated lens-light {key!r} stub has no file entry in {path!r}.")
-                from herculens_wrapper.utils import load_array_file
+                from .storage import load_array_file
                 values[key] = load_array_file(os.path.join(run_dir, filename))
     return result
 
@@ -2201,7 +2173,7 @@ def get_init_params(
         )
 
     if init_params_path is not None:
-        from herculens_wrapper.utils import resolve_init_run_dir
+        from .storage import resolve_init_run_dir
 
         resolved_init_path = resolve_init_run_dir(init_params_path)
         init_dir = resolved_init_path if os.path.isdir(str(resolved_init_path)) else os.path.dirname(
@@ -2279,7 +2251,7 @@ def get_init_params(
                 npy_name = ks[pixelated_source_index]['pixels'].get('file')
                 npy_path = os.path.join(init_dir, npy_name)
                 ks0 = dict(ks[pixelated_source_index])
-                from herculens_wrapper.utils import load_array_file
+                from .storage import load_array_file
                 ks0['pixels'] = load_array_file(npy_path)
                 if 'pixels_wn' in ks0 and isinstance(ks0['pixels_wn'], dict) and ks0['pixels_wn'].get('_format') in {'pixelated_pixels_fits', 'pixelated_pixels_npy'}:
                     npy_wn_name = ks0['pixels_wn'].get('file')
@@ -2347,7 +2319,7 @@ def get_init_params(
                     if has_pixel_array:
                         pixels_proj = jnp.asarray(pixelated_values['pixels'], dtype=jnp.float64)
                     else:
-                        from herculens_wrapper.utils import load_array_file
+                        from .storage import load_array_file
                         pixels_proj = load_array_file(os.path.join(init_dir, pixelated_values['pixels'].get('file')))
                     
                     prior_type = getattr(prob_model, 'prior_type', 'matern')
@@ -2525,68 +2497,6 @@ def get_init_params(
     return init_params
 
 
-def resolve_fixed_kwargs(init_params_path, component):
-    info = load_kwargs_init_json(init_params_path)
-    if component == 'lens_mass':
-        key = 'kwargs_lens'
-    elif component == 'lens_light':
-        key = 'kwargs_lens_light'
-    elif component == 'source_light':
-        key = 'kwargs_source'
-    else:
-        raise ValueError(f"Unknown component to fix: {component}")
-        
-    fixed = info.get(key)
-    if not fixed:
-        raise ValueError(
-            f"Fixing {component} requires {key!r} in the init kwargs file at {init_params_path!r}."
-        )
-        
-    if component == 'source_light' and isinstance(fixed, list):
-        init_dir = init_params_path if os.path.isdir(str(init_params_path)) else os.path.dirname(
-            os.path.abspath(str(init_params_path))
-        )
-        fixed_copy = list(fixed)
-        for index, kw in enumerate(fixed):
-            if not isinstance(kw, dict):
-                continue
-            fixed_copy[index] = dict(kw)
-            for pixel_key in ('pixels', 'pixels_wn'):
-                stub = kw.get(pixel_key)
-                if not (
-                    isinstance(stub, dict)
-                    and stub.get('_format') in {'pixelated_pixels_fits', 'pixelated_pixels_npy'}
-                ):
-                    continue
-                from herculens_wrapper.utils import load_array_file
-                fixed_copy[index][pixel_key] = load_array_file(
-                    os.path.join(init_dir, stub.get('file'))
-                )
-        fixed = fixed_copy
-            
-    return fixed
-
-
-def create_pixel_grids(npix, pix_scl):
-    half_size = npix * pix_scl / 2
-    ra_at_xy_0 = dec_at_xy_0 = -half_size + pix_scl / 2
-    transform_pix2angle = pix_scl * np.eye(2)
-    pixel_grid = PixelGrid(
-        nx=npix, ny=npix,
-        ra_at_xy_0=ra_at_xy_0, dec_at_xy_0=dec_at_xy_0,
-        transform_pix2angle=transform_pix2angle,
-    )
-    ps_grid_npix = 2 * npix + 1
-    ps_grid_pix_scl = (pix_scl * npix) / ps_grid_npix
-    ps_grid_half_size = ps_grid_npix * ps_grid_pix_scl / 2.
-    ps_grid = PixelGrid(
-        nx=ps_grid_npix, ny=ps_grid_npix,
-        ra_at_xy_0=-ps_grid_half_size + ps_grid_pix_scl / 2.,
-        dec_at_xy_0=-ps_grid_half_size + ps_grid_pix_scl / 2.,
-        transform_pix2angle=ps_grid_pix_scl * np.eye(2),
-    )
-    return pixel_grid, ps_grid
-
 class LensImageExtension(LensImage):
     def __init__(
         self,
@@ -2682,7 +2592,7 @@ class LensImageExtension(LensImage):
 
         x_grid_img, y_grid_img = self.ImageNumerics.coordinates_evaluate
         if self._rtu_grid_source:
-            from herculens_wrapper.rtu import ray_transformed_uniform_coordinates
+            from .rtu import ray_transformed_uniform_coordinates
 
             mask_x, mask_y = self.MassModel.ray_shooting(
                 self._rtu_image_x, self._rtu_image_y, kwargs_lens, k=k_lens,
@@ -2776,7 +2686,7 @@ class LensImageExtension(LensImage):
             if self._source_arc_mask_flat is not None and not self._rtu_grid_source:
                 source_model *= self._source_arc_mask_flat
             if kwargs_extinction is not None:
-                from herculens_wrapper.api.extinction import bandpass_transmission
+                from ..extinction import bandpass_transmission
 
                 template, coefficients, weights = self.extinction_screen
                 source_model *= bandpass_transmission(
@@ -2901,7 +2811,7 @@ class LensImageExtension(LensImage):
         """
         if not self._rtu_grid_source:
             raise RuntimeError("get_rtu_source_plane_grid() is only available for an RTU source grid.")
-        from herculens_wrapper.rtu import ray_transformed_uniform_physical_grid
+        from .rtu import ray_transformed_uniform_physical_grid
 
         mask_x, mask_y = self.MassModel.ray_shooting(
             self._rtu_image_x, self._rtu_image_y, kwargs_lens, k=k_lens,
@@ -3191,47 +3101,6 @@ class MPLensImageExtension(MPLensImage):
 
         return x_src, y_src, extent_src
 
-
-
-def get_best_pixel_size(lens_image, herc_dict, source_grid_scale, return_full=False):
-    from sklearn.neighbors import NearestNeighbors
-
-    x_ss_grid, y_ss_grid = lens_image.ImageNumerics.coordinates_evaluate
-    mask = lens_image._source_arc_mask_flat.astype(bool)
-    x_ss_trace, y_ss_trace = lens_image.MassModel.ray_shooting(
-        x_ss_grid[mask].flatten(),
-        y_ss_grid[mask].flatten(),
-        herc_dict['kwargs_lens'],
-    )
-
-    _, _, extent = lens_image.mask_extent(
-        x_ss_trace,
-        y_ss_trace,
-        100,
-        grid_scale=source_grid_scale,
-    )
-
-    full_size = jax.device_get(extent[1] - extent[0])
-    tdx = (
-        (x_ss_trace >= extent[0])
-        & (x_ss_trace <= extent[1])
-        & (y_ss_trace >= extent[2])
-        & (y_ss_trace <= extent[3])
-    )
-
-    jax.block_until_ready(x_ss_trace)
-    jax.block_until_ready(y_ss_trace)
-    x_trim = jax.device_get(x_ss_trace[tdx])
-    y_trim = jax.device_get(y_ss_trace[tdx])
-    samples = np.vstack([x_trim, y_trim]).T
-    nbrs = NearestNeighbors(n_neighbors=2, algorithm='ball_tree').fit(samples)
-    distances, _ = nbrs.kneighbors(samples)
-
-    mean_distance = np.mean(distances[:, 1])
-    pixel_grid_shape = int(full_size / (5 * mean_distance) + 1)
-    if return_full:
-        return pixel_grid_shape, x_trim, y_trim, mean_distance, full_size
-    return pixel_grid_shape
 
 
 def create_lens_image(

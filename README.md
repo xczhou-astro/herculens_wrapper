@@ -1,54 +1,14 @@
 # Herculens Wrapper API
 
-本文只介绍公开 API 的方法和用法。所有公开对象均从 `herculens_wrapper.api` 导入。
+所有公开对象均从 `herculens_wrapper.api` 导入。建模脚本和 notebook 通过
+`SingleBandModel.run()` 或 `MultiBandModel.run()` 执行拟合。
+建模、采样和诊断绘图的底层实现位于 `herculens_wrapper.api._backend`。
 
-## Sky Workbench：从 FITS 大图生成 STARRED PSF
-
-本地网页按「载入 sky 图像 → 查找点源候选 → 人工选择 → STARRED 拟合 PSF」
-的顺序工作。PSF 优化步骤参考 `coadd/psf_modelling.py`。启动：
-
-```bash
-python -m pip install -r sky_workbench/requirements.txt
-python -m sky_workbench.app
-```
-
-打开 <http://127.0.0.1:5073>，选择本机 FITS（默认识别 `SCI` 和 `ERR` HDU）。
-图像使用与 `coadd/starfinder.py` 相同的 `viridis` 对数配色，并保持原始像素比例。
-滚轮缩放、拖动平移，在当前视野查找候选，点击选用或取消点源。
-设置奇数像素的输出 PSF 尺寸并选择输出文件夹后运行 STARRED。拟合切片比
-输出 PSF 每边多 10 像素，输出从中心裁取，仅保存与原图相同像素尺度的
-`psf_modelled.fits`。同时保存 `selected_stars.csv`、`selection.json` 和
-`starred.log`。拟合时为每颗星估计并拟合局部常数背景，读取可用的
-`COVERAGE_MASK` / `DQ`，屏蔽附近明显点源。页面显示 PSF 和观测、模型、
-`残差 / ERR` 对比图；输出目录还有 `quality.json`、`quality.png`、
-`star_residuals.fits` 和 `radial_profiles.csv`。选中至少 3 颗星时，先留出
-最后一颗做独立验证，再用全部星拟合最终 PSF，并保存 `holdout_quality.png`。
-边缘点源的缩略图可显示缺失区域；输出 PSF 覆盖的区域仍须完全落在原图内。
-
-`coadd/coadd.py` 使用 WCS 双线性重采样和逆方差合并，并未调用 AstroDrizzle。
-重采样仍会产生相邻像素间的噪声相关性；`ERR` 只描述逐像素标准差，因此
-质量图中的 `残差 / ERR` 是诊断量，不能单独当作严格的独立像素卡方检验。
-
-STARRED 需要 `starred-astro` 和 JAX。程序优先使用当前 Python；也会查找本机
-Conda 的 `utils` 或 `herculens` 环境。可用 `STARRED_PYTHON=/path/to/python`
-指定拟合所用的解释器。网页默认只监听 `127.0.0.1`。
-
-## 交互式点源 ray-tracing viewer
-
-仓库包含一个独立的本地界面，用于从已有质量模型检查点源及其扩展
-Gaussian 源的像。启动后选择观测图像和包含 `kwargs_result.json` 的拟合目录：
+在仓库根目录安装：
 
 ```bash
-python point_source_gui/start_gui.py
+python -m pip install -e .
 ```
-
-页面会优先从结果目录附近的 `model_configuration.json` 或 `config.json`
-读取 `lens_mass_type_list`。如果该配置文件不在目录中，在 **Mass types**
-字段按拟合时相同的顺序填入类型，例如 `EPL, SHEAR`。设置拟合使用的
-pixel scale 后，点击左侧 image-plane 图中的点：页面会显示该点的
-source-plane 坐标和 caustic，并给出以该位置为中心、可调 `sigma` 的 Gaussian
-在 image plane 中形成的 1σ、2σ、3σ 等值线。图像必须与拟合时使用的
-中心、裁切和 pixel scale 相同。
 
 ## 1. 基本流程
 
@@ -945,26 +905,6 @@ result = model.run(
 )
 ```
 
-### Pixelated SVI → HMC runners
-
-`edgeon_source/base_basic.py` 与 `base_transfer.py` 默认只运行
-`pixelated_svi → pixelated_hmc`。可选择 `--stage pipeline`、
-`--stage pixelated_svi`、`--stage pixelated_hmc`；`pixelated_pipeline`
-保留为 `pipeline` 的兼容别名。
-
-SVI 默认从 seeded `init_to_median(num_samples=25)` 初始化所有自由参数，
-不查找 parametric 结果，不执行 image/source 初始化匹配 SVI。
-显式 `--init-params-path` 仍可载入已有数值初值，`--components` 可限制成分。
-跨波段 mass 的 warm-start／fixed 模式保留，中心继续采样。
-HMC 自动选择当前波段最佳 pixelated SVI run，或用 `--hmc-init-path` 指定。
-多 GPU hybrid HMC、文字进度及 checkpoint 行为保持不变。
-
-旧版 runner 已保存在 `edgeon_source/legacy_scripts/`，包含 parametric 阶段
-以及 `--pixelated-init-match`、`--pixelated-init-iterations` 等旧选项。
-需要旧流程时，建模脚本改用 `legacy_scripts.base_basic` 或
-`legacy_scripts.base_transfer`。对应的 wrapper API 初始化方法继续保留，
-供 legacy runner 和直接 API 调用使用。详见该目录的 README。
-
 ### 初始模型图
 
 ```python
@@ -1075,10 +1015,11 @@ posterior draws 数，包括中间诊断图和最终逐像素中位数图像，�
 也会增加显存需求。它不会改变 `num_samples`、`num_chains`、`checkpoint_interval`
 或参与中位数计算的样本集合。
 
-多 GPU/MIG HMC 使用 `chain_method="parallel"`，每条 chain 占用一个可见 JAX device。启动程序前设置可见设备：
+多 GPU/MIG HMC 使用 `chain_method="parallel"`，每条 chain 占用一个可见 JAX device。
+以下用 `fit_lens.py` 代表调用 `model.run()` 的建模脚本。启动脚本前设置可见设备。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3 python run.py
+CUDA_VISIBLE_DEVICES=0,1,2,3 python fit_lens.py
 ```
 
 两张 GPU 各运行两条链时，使用混合模式；`num_chains` 是总链数：
@@ -1094,7 +1035,7 @@ hmc = SamplerConfig.hmc(
 )
 ```
 
-启动时使用 `CUDA_VISIBLE_DEVICES=8,9 python run.py`。混合模式使用
+启动时使用 `CUDA_VISIBLE_DEVICES=8,9 python fit_lens.py`。混合模式使用
 `pmap(vmap(...))`，跨设备分配链，并在每张设备内向量化。NUTS 和
 Gibbs-within-HMC 均接入该模式，posterior 和 checkpoint 仍保存在同一个运行目录，
 对外保留四条独立链。总链数必须能被每设备链数整除，且可见 JAX device 数足够；
@@ -1106,19 +1047,6 @@ Gibbs-within-HMC 均接入该模式，posterior 和 checkpoint 仍保存在同�
 每批采样和 checkpoint 日志仍保留。
 每张 GPU 的显存需要容纳两条链，实际速度与显存用量需在服务器上验证。
 默认 `auto`、`parallel`、`vectorized` 的选择逻辑保持原样。
-
-服务器验证文件为 `tests/test_hybrid_hmc.py`（本地未运行；`tests/` 被 Git 忽略，
-同步代码时请同时复制该文件）。在仓库根目录运行：
-
-```bash
-CUDA_VISIBLE_DEVICES=8,9 python -c 'import jax; print(jax.devices())'
-CUDA_VISIBLE_DEVICES=8,9 python -m pytest tests/test_hybrid_hmc.py -q -rs
-```
-
-测试包括两设备上的链分配、NUTS / Gibbs 四链采样、checkpoint 序列化及恢复一致性、
-HDF5 样本和诊断数组形状。设备不足时 GPU 测试会跳过，请确认没有相关 skip。
-还包括文字回调的更新频率、跨设备进度汇总，以及开启日志前后样本和 RNG 状态
-的一致性检查，包括从 checkpoint 状态继续采样的情况。
 
 ### 恢复中断的 HMC
 

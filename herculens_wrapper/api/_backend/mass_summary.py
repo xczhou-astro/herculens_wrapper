@@ -68,8 +68,8 @@ def add_posterior_mass_intervals(
     """
     import jax
     import jax.numpy as jnp
-    from .api.mass_posterior import posterior_interval
-    from .visualizations import lens_mass_ellipticity_summary
+    from ..mass_posterior import posterior_interval
+    from .plotting import lens_mass_ellipticity_summary
 
     if isinstance(batch_size,bool) or not isinstance(batch_size,(int,np.integer)) or batch_size < 1:
         raise ValueError('batch_size must be a positive integer.')

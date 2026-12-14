@@ -6,6 +6,88 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 
+def _center_crop(image, crop_size):
+    if isinstance(crop_size, int):
+        crop_h = crop_w = crop_size
+    else:
+        crop_h, crop_w = crop_size
+    h, w = image.shape[:2]
+    start_y = max((h - crop_h) // 2, 0)
+    start_x = max((w - crop_w) // 2, 0)
+    return image[start_y:start_y + crop_h, start_x:start_x + crop_w]
+
+
+def create_source_arc_mask_from_radius(image_shape, pixel_scale, radius_config):
+    """
+    Create a 2D boolean ring (annulus) mask on the image plane from radius limits (in arcseconds).
+
+    Parameters
+    ----------
+    image_shape : tuple of (int, int)
+        Shape (ny, nx) of the image grid.
+    pixel_scale : float
+        Pixel scale in arcsec/pixel.
+    radius_config : dict or tuple or list
+        Specifies inner and outer radius in arcseconds.
+        Example: {'inner': 0.2, 'outer': 0.4} or (0.2, 0.4).
+
+    Returns
+    -------
+    np.ndarray (bool)
+        2D boolean array of shape image_shape.
+    """
+    if radius_config is None:
+        return None
+
+    r_inner = 0.0
+    r_outer = np.inf
+
+    if isinstance(radius_config, dict):
+        r_inner = float(radius_config.get('inner', radius_config.get('r_in', radius_config.get('min', 0.0))))
+        r_outer = float(radius_config.get('outer', radius_config.get('r_out', radius_config.get('max', np.inf))))
+    elif isinstance(radius_config, (list, tuple)) and len(radius_config) >= 2:
+        r_inner = float(radius_config[0])
+        r_outer = float(radius_config[1])
+    else:
+        raise ValueError(
+            f"Invalid source_arc_mask_radius format: {radius_config}. "
+            "Must be a dict like {{'inner': 0.2, 'outer': 0.4}} or tuple/list (0.2, 0.4)."
+        )
+
+    ny, nx = image_shape
+    x = (np.arange(nx) - (nx - 1) / 2.0) * float(pixel_scale)
+    y = (np.arange(ny) - (ny - 1) / 2.0) * float(pixel_scale)
+    xx, yy = np.meshgrid(x, y)
+    r = np.hypot(xx, yy)
+
+    mask = (r >= r_inner) & (r <= r_outer)
+    return mask
+
+
+def create_pixel_grids(npix, pix_scl):
+    """Return the centred image and point-source grids used by the lens model."""
+    from herculens.Coordinates.pixel_grid import PixelGrid
+
+    half_size = npix * pix_scl / 2
+    ra_at_xy_0 = dec_at_xy_0 = -half_size + pix_scl / 2
+    transform_pix2angle = pix_scl * np.eye(2)
+    pixel_grid = PixelGrid(
+        nx=npix, ny=npix,
+        ra_at_xy_0=ra_at_xy_0, dec_at_xy_0=dec_at_xy_0,
+        transform_pix2angle=transform_pix2angle,
+    )
+    ps_grid_npix = 2 * npix + 1
+    ps_grid_pix_scl = (pix_scl * npix) / ps_grid_npix
+    ps_grid_half_size = ps_grid_npix * ps_grid_pix_scl / 2.
+    ps_grid = PixelGrid(
+        nx=ps_grid_npix, ny=ps_grid_npix,
+        ra_at_xy_0=-ps_grid_half_size + ps_grid_pix_scl / 2.,
+        dec_at_xy_0=-ps_grid_half_size + ps_grid_pix_scl / 2.,
+        transform_pix2angle=ps_grid_pix_scl * np.eye(2),
+    )
+    return pixel_grid, ps_grid
+
+
 @dataclass
 class SingleBandData:
     image: np.ndarray
@@ -138,8 +220,8 @@ class SingleBandData:
             raise ValueError("crop_size must be a positive integer or None.")
         if self.crop_size > min(self.image.shape):
             raise ValueError(f"crop_size={self.crop_size} exceeds image shape {self.image.shape}.")
-        from herculens_wrapper.utils import center_crop
-        self.image, self.noise = center_crop(self.image, self.crop_size), center_crop(self.noise, self.crop_size)
+        self.image = _center_crop(self.image, self.crop_size)
+        self.noise = _center_crop(self.noise, self.crop_size)
 
     def _apply_background_subtraction(self) -> None:
         settings = self.background_subtract
@@ -353,8 +435,7 @@ class SingleBandData:
         """Apply data preprocessing and validation to a loaded mask array."""
         mask = np.asarray(mask)
         if self.crop_size is not None:
-            from herculens_wrapper.utils import center_crop
-            mask = center_crop(mask, self.crop_size)
+            mask = _center_crop(mask, self.crop_size)
         if mask.shape != self.image.shape:
             raise ValueError(f"{role} shape {mask.shape} does not match image shape {self.image.shape}.")
         if not np.all(np.isfinite(mask)):
@@ -370,7 +451,6 @@ class SingleBandData:
             if self.source_arc_mask_path is not None:
                 self._source_arc_mask = self._load_mask(self.source_arc_mask_path, "source arc mask", binary=False)
             elif self.source_arc_mask_radius is not None:
-                from herculens_wrapper.utils import create_source_arc_mask_from_radius
                 self._source_arc_mask = create_source_arc_mask_from_radius(
                     self.image.shape, self.pixel_scale, self.source_arc_mask_radius,
                 )

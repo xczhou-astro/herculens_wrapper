@@ -13,7 +13,7 @@ from herculens_wrapper.api import (
     SingleBandModel,
     StellarMassMGE,
 )
-from herculens_wrapper.models import (
+from herculens_wrapper.api._backend.modeling import (
     _normalize_link_spec,
     _resolve_link,
     param_list_to_init_kwargs,

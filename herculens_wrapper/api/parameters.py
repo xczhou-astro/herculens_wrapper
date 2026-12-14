@@ -9,7 +9,7 @@ from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 
-from ..priors import is_sampled_prior
+from ._backend.priors import is_sampled_prior
 
 
 class Parameter:
@@ -441,7 +441,7 @@ def _initialize_fixed_profiles(profiles, initial_parameters, components, compone
             if isinstance(pixels, Mapping):
                 if directory is None or "file" not in pixels:
                     raise ValueError("Pixel file references require a kwargs_result.json path.")
-                from ..utils import load_array_file
+                from ._backend.storage import load_array_file
                 pixels = load_array_file(directory / pixels["file"])
             pixels = np.asarray(pixels)
             if pixels.ndim != 2 or not np.issubdtype(pixels.dtype, np.number) or not np.all(np.isfinite(pixels)):

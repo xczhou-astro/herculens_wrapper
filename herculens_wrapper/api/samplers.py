@@ -4,14 +4,12 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import pickle
-# import shutil
-import sys
 import tempfile
 from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 import numpy as np
 from ._logging import logged_result_output
-from .models import SamplerName
+from .models import SamplerName, _pixelated_source_index
 
 
 _SVI_COMPLETION_FILES = (
@@ -28,16 +26,6 @@ def _validate_hmc_batch_size(value: int) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
         raise ValueError("hmc_batch_size must be a positive integer.")
     return int(value)
-
-
-def _pixelated_source_index(type_list, kwargs_source=None):
-    for index, profile_type in enumerate(type_list.get("source_light_type_list", [])):
-        if str(profile_type).upper() == "PIXELATED":
-            return index
-    return next((
-        index for index, values in enumerate(kwargs_source or [])
-        if isinstance(values, Mapping) and "pixels" in values
-    ), None)
 
 
 def _source_plane_fits_arrays(result, model, kwargs, type_list, components):
@@ -83,12 +71,12 @@ def _source_plane_fits_arrays(result, model, kwargs, type_list, components):
 
     # Parametric sources have no stored pixel array.  Use the same fixed
     # physical grid for every HMC draw before taking the per-pixel median.
-    from ..visualizations import _parametric_source_plane_grid
+    from ._backend.plotting import _parametric_source_plane_grid
     x, y, _ = _parametric_source_plane_grid(
         lens_image, kwargs.get("kwargs_lens"), 80, 80, model.data.pixel_scale,
     )
     if result.samples is not None:
-        from ..samplers import evaluate_mcmc_parametric_source_plane_median
+        from ._backend.inference import evaluate_mcmc_parametric_source_plane_median
         pixels = evaluate_mcmc_parametric_source_plane_median(
             model.prob_model, result.samples, x, y,
         )
@@ -327,7 +315,7 @@ def analyze_hmc_degeneracies(
     if not isinstance(kwargs_result, Mapping):
         raise ValueError(f"kwargs_result.json must contain a dictionary: {kwargs_path}")
 
-    from ..samplers import _load_hmc_samples_hdf5
+    from ._backend.inference import _load_hmc_samples_hdf5
 
     samples, _ = _load_hmc_samples_hdf5(str(archive))
     scalar_sites: dict[str, np.ndarray] = {}
@@ -438,6 +426,70 @@ def analyze_hmc_degeneracies(
     }
 
 
+def _plot_truth_posteriors(
+    directory, labels, values, true_values, max_samples, *, caller, round_to=None,
+):
+    """Write the one-dimensional summaries and the optional corner plot."""
+    import matplotlib.pyplot as plt
+
+    summary: dict[str, dict[str, float]] = {}
+    ncols = min(3, len(values))
+    nrows = int(np.ceil(len(values) / ncols))
+    figure, axes = plt.subplots(nrows, ncols, figsize=(5.2 * ncols, 3.6 * nrows), squeeze=False)
+    for index, (label, draws, true_value) in enumerate(zip(labels, values, true_values)):
+        axis = axes.flat[index]
+        median, p16, p84 = np.percentile(draws, [50.0, 16.0, 84.0])
+        summary[label] = {
+            "truth": true_value, "median": float(median),
+            "lower_1sigma": float(median - p16), "upper_1sigma": float(p84 - median),
+        }
+        axis.hist(draws, bins="auto", density=True, histtype="stepfilled", color="tab:blue", alpha=0.55)
+        axis.axvspan(p16, p84, color="tab:blue", alpha=0.16, label="posterior 1σ")
+        axis.axvline(median, color="tab:blue", lw=1.7, label="posterior median")
+        axis.axvline(true_value, color="tab:red", lw=1.8, ls="--", label="truth")
+        title = label
+        if round_to is not None:
+            lower, upper = median - p16, p84 - median
+            title += (
+                f"\n{median:.{round_to}f} "
+                f"(+{upper:.{round_to}f}/−{lower:.{round_to}f})"
+            )
+        axis.set(title=title, xlabel="parameter value", ylabel="posterior density")
+        axis.legend(fontsize=8)
+    for axis in axes.flat[len(values):]:
+        axis.remove()
+    figure.suptitle("HMC posterior versus truth", y=1.01)
+    figure.tight_layout()
+    one_d_path = directory / "posterior_truth_1d.png"
+    figure.savefig(one_d_path, dpi=180, bbox_inches="tight")
+    plt.close(figure)
+
+    corner_path: Path | None = None
+    if len(values) >= 2:
+        try:
+            import corner
+        except ImportError as error:
+            raise ImportError(
+                f"{caller}() needs the optional 'corner' package for its 2D plot."
+            ) from error
+        n_draws = min(len(draws) for draws in values)
+        matrix = np.column_stack([draws[:n_draws] for draws in values])
+        if n_draws > max_samples:
+            matrix = matrix[np.random.default_rng(42).choice(n_draws, size=max_samples, replace=False)]
+        # For a 2D Gaussian these enclosed-probability levels correspond to
+        # the familiar nested 1σ, 2σ, and 3σ contours.
+        figure = corner.corner(
+            matrix, labels=labels, truths=true_values, truth_color="tab:red",
+            quantiles=[0.16, 0.5, 0.84], levels=[0.393, 0.865, 0.989],
+            show_titles=True, title_fmt=".4g" if round_to is None else f".{round_to}f",
+        )
+        corner_path = directory / "posterior_truth_corner.png"
+        figure.savefig(corner_path, dpi=180, bbox_inches="tight")
+        plt.close(figure)
+
+    return summary, one_d_path, corner_path
+
+
 def compare_hmc_truth(
     hmc_samples: str | Path,
     truth: Mapping[str, Any] | str | Path,
@@ -469,7 +521,7 @@ def compare_hmc_truth(
         archive = archive / "hmc_samples.h5"
     if archive.name != "hmc_samples.h5" or not archive.is_file():
         raise FileNotFoundError("hmc_samples must be a run directory or an existing hmc_samples.h5 file.")
-    from ..samplers import _load_hmc_samples_hdf5
+    from ._backend.inference import _load_hmc_samples_hdf5
 
     samples, _ = _load_hmc_samples_hdf5(str(archive))
     if not samples:
@@ -551,62 +603,10 @@ def compare_hmc_truth(
     if not values:
         raise ValueError("No comparable scalar sites found for the requested components.")
 
-    import matplotlib.pyplot as plt
-
-    summary: dict[str, dict[str, float]] = {}
-    ncols = min(3, len(values))
-    nrows = int(np.ceil(len(values) / ncols))
-    figure, axes = plt.subplots(nrows, ncols, figsize=(5.2 * ncols, 3.6 * nrows), squeeze=False)
-    for index, (label, draws, true_value) in enumerate(zip(labels, values, true_values)):
-        axis = axes.flat[index]
-        median, p16, p84 = np.percentile(draws, [50.0, 16.0, 84.0])
-        summary[label] = {
-            "truth": true_value, "median": float(median),
-            "lower_1sigma": float(median - p16), "upper_1sigma": float(p84 - median),
-        }
-        axis.hist(draws, bins="auto", density=True, histtype="stepfilled", color="tab:blue", alpha=0.55)
-        axis.axvspan(p16, p84, color="tab:blue", alpha=0.16, label="posterior 1σ")
-        axis.axvline(median, color="tab:blue", lw=1.7, label="posterior median")
-        axis.axvline(true_value, color="tab:red", lw=1.8, ls="--", label="truth")
-        lower, upper = median - p16, p84 - median
-        axis.set(
-            title=(
-                f"{label}\n"
-                f"{median:.{round_to}f} "
-                f"(+{upper:.{round_to}f}/−{lower:.{round_to}f})"
-            ),
-            xlabel="parameter value", ylabel="posterior density",
-        )
-        axis.legend(fontsize=8)
-    for axis in axes.flat[len(values):]:
-        axis.remove()
-    figure.suptitle("HMC posterior versus truth", y=1.01)
-    figure.tight_layout()
-    one_d_path = directory / "posterior_truth_1d.png"
-    figure.savefig(one_d_path, dpi=180, bbox_inches="tight")
-    plt.close(figure)
-
-    corner_path: Path | None = None
-    if len(values) >= 2:
-        try:
-            import corner
-        except ImportError as error:
-            raise ImportError("compare_hmc_truth() needs the optional 'corner' package for its 2D plot.") from error
-        n_draws = min(len(draws) for draws in values)
-        matrix = np.column_stack([draws[:n_draws] for draws in values])
-        if n_draws > max_samples:
-            matrix = matrix[np.random.default_rng(42).choice(n_draws, size=max_samples, replace=False)]
-        # For a 2D Gaussian these enclosed-probability levels correspond to
-        # the familiar nested 1σ, 2σ, and 3σ contours.
-        figure = corner.corner(
-            matrix, labels=labels, truths=true_values, truth_color="tab:red",
-            quantiles=[0.16, 0.5, 0.84], levels=[0.393, 0.865, 0.989],
-            show_titles=True, title_fmt=f".{round_to}f",
-        )
-        corner_path = directory / "posterior_truth_corner.png"
-        figure.savefig(corner_path, dpi=180, bbox_inches="tight")
-        plt.close(figure)
-
+    summary, one_d_path, corner_path = _plot_truth_posteriors(
+        directory, labels, values, true_values, max_samples,
+        caller="compare_hmc_truth", round_to=round_to,
+    )
     summary_path = directory / "posterior_truth_summary.json"
     summary_path.write_text(json.dumps({
         "hmc_samples": str(archive), "components": selected_components,
@@ -664,7 +664,7 @@ def hmc_one_sigma_kwargs(
     kwargs_from_params: Any | None = None,
 ) -> dict[str, Any]:
     """Build one-sigma HMC uncertainties in the legacy kwargs-sigma layout."""
-    from ..utils import append_array_fits, kwargs_best_to_json_pixelated_npy
+    from ._backend.storage import append_array_fits, kwargs_best_to_json_pixelated_npy
 
     root = Path(directory)
     kwargs_from_params = prob_model.params2kwargs if kwargs_from_params is None else kwargs_from_params
@@ -884,7 +884,7 @@ class FitResult:
         if self.samples is not None:
             components = self.derived.get("component_medians")
             if components is None or self.derived.get("sample_likelihood_summary") is None:
-                from ..samplers import evaluate_mcmc_component_medians
+                from ._backend.inference import evaluate_mcmc_component_medians
                 evaluated = evaluate_mcmc_component_medians(
                     model.prob_model, self.samples, batch_size=batch_size,
                 )
@@ -1030,55 +1030,9 @@ class FitResult:
                 "the declared profiles, and the truth kwargs dictionary."
             )
 
-        import matplotlib.pyplot as plt
-
-        summary: dict[str, dict[str, float]] = {}
-        ncols = min(3, len(values))
-        nrows = int(np.ceil(len(values) / ncols))
-        figure, axes = plt.subplots(nrows, ncols, figsize=(5.2 * ncols, 3.6 * nrows), squeeze=False)
-        for index, (label, draws, true_value) in enumerate(zip(labels, values, truths)):
-            axis = axes.flat[index]
-            median, lower, upper = np.percentile(draws, [50.0, 16.0, 84.0])
-            summary[label] = {
-                "truth": true_value,
-                "median": float(median),
-                "lower_1sigma": float(median - lower),
-                "upper_1sigma": float(upper - median),
-            }
-            axis.hist(draws, bins="auto", density=True, histtype="stepfilled", color="tab:blue", alpha=0.55)
-            axis.axvspan(lower, upper, color="tab:blue", alpha=0.16, label="posterior 1σ")
-            axis.axvline(median, color="tab:blue", lw=1.7, label="posterior median")
-            axis.axvline(true_value, color="tab:red", lw=1.8, ls="--", label="truth")
-            axis.set(title=label, xlabel="parameter value", ylabel="posterior density")
-            axis.legend(fontsize=8)
-        for axis in axes.flat[len(values):]:
-            axis.remove()
-        figure.suptitle("HMC posterior versus truth", y=1.01)
-        figure.tight_layout()
-        one_d_path = directory / "posterior_truth_1d.png"
-        figure.savefig(one_d_path, dpi=180, bbox_inches="tight")
-        plt.close(figure)
-
-        corner_path: Path | None = None
-        if len(values) >= 2:
-            try:
-                import corner
-            except ImportError as error:
-                raise ImportError("compare_truth() needs the optional 'corner' package for its 2D plot.") from error
-            common_count = min(len(item) for item in values)
-            matrix = np.column_stack([item[:common_count] for item in values])
-            if common_count > max_samples:
-                rng = np.random.default_rng(42)
-                matrix = matrix[rng.choice(common_count, size=max_samples, replace=False)]
-            figure = corner.corner(
-                matrix, labels=labels, truths=truths, truth_color="tab:red",
-                quantiles=[0.16, 0.5, 0.84], levels=[0.393, 0.865, 0.989],
-                show_titles=True, title_fmt=".4g",
-            )
-            corner_path = directory / "posterior_truth_corner.png"
-            figure.savefig(corner_path, dpi=180, bbox_inches="tight")
-            plt.close(figure)
-
+        summary, one_d_path, corner_path = _plot_truth_posteriors(
+            directory, labels, values, truths, max_samples, caller="compare_truth",
+        )
         summary_path = directory / "posterior_truth_summary.json"
         summary_path.write_text(json.dumps({
             "components": selected_components,
@@ -1360,7 +1314,7 @@ class FitResult:
 
     def _point_source_positions(self) -> dict[str, Any]:
         """Positions for source-plane diagnostics of this fitted model."""
-        from ..visualizations import _point_source_positions
+        from ._backend.plotting import _point_source_positions
 
         model = self._require_model()
         return _point_source_positions(model.lens_image, self._kwargs_result())
@@ -1419,7 +1373,7 @@ class FitResult:
 
     def plot_image_plane(self, *, save_path: str | Path | None = None, residual_vis_max: float = 0.0) -> Path:
         """Create the wrapper's 2×3 image-plane component diagnostic."""
-        from ..visualizations import plot_image_plane
+        from ._backend.plotting import plot_image_plane
         model = self._require_model()
         reduced_chi2 = self.metrics().get("reduced_chi2_median")
         noise_map = self._effective_noise_map()
@@ -1434,7 +1388,7 @@ class FitResult:
 
     def plot_composite(self, *, save_path: str | Path | None = None, residual_vis_max: float = 0.0) -> Path:
         """Create the wrapper's 2×3 composite/source-plane diagnostic."""
-        from ..visualizations import plot_composite_2x3_panel
+        from ._backend.plotting import plot_composite_2x3_panel
         model = self._require_model()
         reduced_chi2 = self.metrics().get("reduced_chi2_median")
         noise_map = self._effective_noise_map()
@@ -1452,7 +1406,7 @@ class FitResult:
     def plot_source_plane(self, *, save_path: str | Path | None = None, source_pixel_scale: float = 0.01,
                           num_pixel: int = 200, scale: str = "linear", residual_vis_max: float = 0.0) -> Path:
         """Plot the reconstructed source plane with caustics where available."""
-        from ..visualizations import plot_source_plane
+        from ._backend.plotting import plot_source_plane
         model = self._require_model()
         return self._legacy_plot_result(
             lambda directory, filename: plot_source_plane(
@@ -1466,7 +1420,7 @@ class FitResult:
     def plot_ring_model_comparison(self, *, save_path: str | Path | None = None, scale: str = "linear",
                                    residual_vis_max: float = 0.0) -> Path:
         """Compare the lens-light-subtracted ring image with its model."""
-        from ..visualizations import plot_ring_model_comparison
+        from ._backend.plotting import plot_ring_model_comparison
         model = self._require_model()
         reduced_chi2 = self.metrics().get("reduced_chi2_median")
         noise_map = self._effective_noise_map()
@@ -1482,7 +1436,7 @@ class FitResult:
 
     def get_source_plane_ray_tracing(self) -> dict[str, Any]:
         """Native image pixels and their source-plane positions, split by arc mask."""
-        from ..visualizations import source_plane_ray_tracing_data
+        from ._backend.plotting import source_plane_ray_tracing_data
         model = self._require_model()
         kwargs = self.derived.get("kwargs") or self._kwargs_result()
         return source_plane_ray_tracing_data(model.lens_image, kwargs, model.data.source_arc_mask)
@@ -1490,7 +1444,7 @@ class FitResult:
     def plot_source_plane_ray_tracing(self, *, save_path: str | Path | None = None,
                                      scale: str = "linear") -> Path:
         """Overlay selected/excluded image rays on the unmasked source raster."""
-        from ..visualizations import plot_source_plane_ray_tracing
+        from ._backend.plotting import plot_source_plane_ray_tracing
         model = self._require_model()
         kwargs = self.derived.get("kwargs") or self._kwargs_result()
         return self._legacy_plot_result(
@@ -1504,7 +1458,7 @@ class FitResult:
     def plot_lens_light_subtraction(self, *, save_path: str | Path | None = None,
                                     scale: str = "linear", residual_vis_max: float = 0.0) -> Path:
         """Plot data, lens-light model, and lens-light-subtracted image."""
-        from ..visualizations import plot_lens_light_subtracted_image
+        from ._backend.plotting import plot_lens_light_subtracted_image
         model = self._require_model()
         suffix = "_log" if scale == "log" else ""
         directory, _, output = self._plot_destination(save_path, f"lens_light_subtracted_image{suffix}.png")
@@ -1526,7 +1480,7 @@ class FitResult:
     def plot_mass_profile_convergence(self, *, save_path: str | Path | None = None,
                                       residual_vis_max: float = 0.0) -> Path:
         """Plot convergence, magnification, and radial mass profile."""
-        from ..visualizations import plot_mass_and_convergence
+        from ._backend.plotting import plot_mass_and_convergence
         model = self._require_model()
         directory, _, output = self._plot_destination(save_path, "mass_profile_convergence.png")
         plot_mass_and_convergence(model.lens_image, self._kwargs_result(), model.data.pixel_scale, str(directory))
@@ -1543,7 +1497,7 @@ class FitResult:
         mass and light orientations follow the fitting-coordinate convention.
         It is not rotated into a FITS-WCS north-up/east-left display.
         """
-        from ..visualizations import plot_mass_light_overlay
+        from ._backend.plotting import plot_mass_light_overlay
 
         model = self._require_model()
         return self._legacy_plot_result(
@@ -1596,7 +1550,7 @@ class FitResult:
         )):
             rendered = axis.imshow(
                 image, origin="lower", extent=extent, cmap="twilight",
-                norm=_normalization(image, "log", signed=False),
+                norm=_normalization(image, "log"),
             )
             axis.set(title=name, xlabel="arcsec", ylabel="arcsec")
             figure.colorbar(rendered, ax=axis, shrink=0.86, label=r"Convergence $\kappa$")
@@ -1608,7 +1562,7 @@ class FitResult:
     def plot_corner(self, *, save_path: str | Path | None = None, num_samples: int = 2_000,
                     max_samples: int = 15_000, residual_vis_max: float = 0.0) -> Path:
         """Plot posterior parameter correlations from HMC samples or an SVI guide."""
-        from ..visualizations import plot_corner_traced_params
+        from ._backend.plotting import plot_corner_traced_params
         samples = self.samples
         if samples is None:
             guide, svi_result = self.details.get("guide"), self.details.get("result")
@@ -1641,12 +1595,13 @@ class FitResult:
         if directory.suffix and not directory.is_dir():
             raise ValueError("output(save_path) expects a directory, not a filename.")
         directory.mkdir(parents=True, exist_ok=True)
-        from ..samplers import kwargs_with_deterministics, model_image_from_deterministics, save_metrics
-        from ..utils import (
-            fit_dof_and_reduced_chi2, json_serializer, kwargs_best_to_json_pixelated_npy,
+        from ._backend.inference import kwargs_with_deterministics, model_image_from_deterministics
+        from ._backend.storage import (
+            json_serializer, kwargs_best_to_json_pixelated_npy,
             save_rtu_source_fits,
         )
-        from ..visualizations import display_init, generate_run_plots
+        from ._backend.plotting import display_init, generate_run_plots
+        from .metrics import _write_fit_metrics
 
         model = self._require_model()
         if model.prob_model is None or model.lens_image is None:
@@ -1663,7 +1618,7 @@ class FitResult:
             else self.derived.get("components")
         )
         if self.samples is not None and components is None:
-            from ..samplers import evaluate_mcmc_component_medians
+            from ._backend.inference import evaluate_mcmc_component_medians
             components = evaluate_mcmc_component_medians(
                 model.prob_model, self.samples, batch_size=batch_size,
             )
@@ -1733,7 +1688,7 @@ class FitResult:
             source_upper = self.derived.get("source_plane_upper")
             if source_lower is not None and source_upper is not None:
                 try:
-                    from ..utils import append_array_fits
+                    from ._backend.storage import append_array_fits
                     source_path = directory / "kwargs_source_pixels.fits"
                     append_array_fits(source_path, source_lower, extension_name="LOWER")
                     append_array_fits(source_path, source_upper, extension_name="UPPER")
@@ -1741,15 +1696,7 @@ class FitResult:
                     skipped["hmc_source_intervals"] = str(error)
 
         metrics = self.metrics()
-        save_metrics(
-            str(directory), metrics["chi2_median"], model.data.likelihood_image,
-            model.num_sampling_parameters, metrics["log_likelihood_median"],
-            fit_dof_and_reduced_chi2,
-            num_params_free=metrics["n_free_parameters"],
-            num_params_physical=metrics["n_physical_parameters"],
-            mask_bool=model.data.likelihood_mask,
-            metric_summary=metrics,
-        )
+        _write_fit_metrics(directory, metrics, model.num_sampling_parameters)
         files: dict[str, Path] = {
             "metrics": directory / "metrics.json",
             "kwargs_result": kwargs_result_path,
@@ -1782,7 +1729,7 @@ class FitResult:
                     sigma_source_values[sigma_source_index]
                     if sigma_source_index is not None else {}
                 )
-                from ..utils import append_array_fits
+                from ._backend.storage import append_array_fits
                 if sigma_source.get("pixels") is not None:
                     append_array_fits(directory / "kwargs_source_pixels.fits", sigma_source["pixels"])
                 if sigma_source.get("pixels_wn") is not None:
@@ -1874,7 +1821,7 @@ class FitResult:
             else "PARAMSET"
         )
         model_name = "median_model" if summary != "PARAMSET" else "best_fit_model"
-        from ..utils import save_named_arrays_fits
+        from ._backend.storage import save_named_arrays_fits
         save_named_arrays_fits(directory / "modeling_result.fits", {
             model_name: best_fit_model,
             "image_data": model.data.likelihood_image,
@@ -1930,7 +1877,7 @@ class SingleBandResultsCombination:
         """
         directory = Path(save_path).expanduser()
         directory.mkdir(parents=True, exist_ok=True)
-        from ..visualizations import plot_multiband_composite
+        from ._backend.plotting import plot_multiband_composite
 
         metrics: list[dict[str, Any]] = []
         bands: list[dict[str, Any]] = []

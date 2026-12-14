@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from numpyro.infer.mcmc import MCMCKernel
 
-from herculens_wrapper.hmc_chains import DEVICE_AXIS, LOCAL_CHAIN_AXIS
+from .hmc_chains import DEVICE_AXIS, LOCAL_CHAIN_AXIS
 
 
 def iteration_number(state):
