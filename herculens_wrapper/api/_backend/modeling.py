@@ -2686,12 +2686,28 @@ class LensImageExtension(LensImage):
             if self._source_arc_mask_flat is not None and not self._rtu_grid_source:
                 source_model *= self._source_arc_mask_flat
             if kwargs_extinction is not None:
-                from ..extinction import bandpass_transmission
+                from ..extinction import bandpass_transmission, bandpass_transmission_av
 
-                template, coefficients, weights = self.extinction_screen
-                source_model *= bandpass_transmission(
-                    kwargs_extinction['peak_av'], template, coefficients, weights,
-                )
+                screen = self.extinction_screen
+                if isinstance(screen, dict) and screen.get("kind") == "pixelated":
+                    import jax.scipy.ndimage as jndimage
+
+                    av_map_2d = kwargs_extinction['av_map_2d']
+                    shift_x = kwargs_extinction.get('shift_x', 0.0)
+                    shift_y = kwargs_extinction.get('shift_y', 0.0)
+                    col = (screen['x_eval'] - shift_x - screen['origin_x']) / screen['pixel_scale']
+                    row = (screen['y_eval'] - shift_y - screen['origin_y']) / screen['pixel_scale']
+                    av_eval = jndimage.map_coordinates(
+                        av_map_2d, [row, col], order=1, mode='constant', cval=0.0,
+                    )
+                    source_model *= bandpass_transmission_av(
+                        av_eval, screen['coefficients'], screen['weights'],
+                    )
+                else:
+                    template, coefficients, weights = screen
+                    source_model *= bandpass_transmission(
+                        kwargs_extinction['peak_av'], template, coefficients, weights,
+                    )
             model += source_model
         if lens_light_add is True:
             model += self.lens_surface_brightness(

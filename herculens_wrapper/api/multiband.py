@@ -15,7 +15,7 @@ from ._backend.priors import is_sampled_prior
 
 from .collections import LensProfileCollection
 from .data import SingleBandData
-from .extinction import ExtinctionScreen
+from .extinction import ExtinctionScreen, PixelatedExtinctionMap
 from ._logging import RunContext, format_configuration, logged_model_run, logged_result_output
 from .models import count_physical_parameters, is_pixelated_latent_site
 from .samplers import SamplerConfig, _validate_hmc_batch_size
@@ -254,6 +254,10 @@ class MultiBandFitResult:
                 order.extend(f"{prefix}ps_{key}_{index}" for key in definition)
             if f"{prefix}source_color_scale" in self.parameters:
                 order.append(f"{prefix}source_color_scale")
+            if f"{prefix}band_shift_x" in self.parameters:
+                order.append(f"{prefix}band_shift_x")
+            if f"{prefix}band_shift_y" in self.parameters:
+                order.append(f"{prefix}band_shift_y")
         return order
 
     @property
@@ -548,7 +552,9 @@ class MultiBandModel:
                  numerics: Mapping[str, Any] | None = None, source_grid_scale: float = 1.0,
                  likelihood_scale: float = 1.0,
                  source_color_priors: Mapping[str, Any] | None = None,
-                 extinction: ExtinctionScreen | None = None):
+                 extinction: ExtinctionScreen | PixelatedExtinctionMap | None = None,
+                 fixed_lens_mass: Sequence[Mapping[str, Any]] | None = None,
+                 band_shift_prior: float | None = None):
         if set(observations.band_names) != set(profiles.bands):
             raise ValueError("observations and profiles must have identical band names.")
         self.observations, self.profiles = observations, profiles
@@ -559,8 +565,12 @@ class MultiBandModel:
                 raise ValueError("A shared source requires shared mass and centres on aligned image grids.")
         if extinction is not None and set(extinction.bandpass) != set(observations.band_names):
             raise ValueError("Supply an extinction bandpass for every observed band.")
+        if band_shift_prior is not None and (not np.isfinite(band_shift_prior) or float(band_shift_prior) <= 0):
+            raise ValueError("band_shift_prior must be a positive finite float (arcsec) or None.")
         self.source_color_priors = deepcopy(source_color_priors)
         self.extinction = extinction
+        self.fixed_lens_mass = deepcopy(fixed_lens_mass)
+        self.band_shift_prior = None if band_shift_prior is None else float(band_shift_prior)
         self.numerics = dict(numerics or {"supersampling_factor": 1})
         self.source_grid_scale, self.likelihood_scale = float(source_grid_scale), float(likelihood_scale)
         self.prob_model = self.bands = None
@@ -609,7 +619,9 @@ class MultiBandModel:
             "likelihood_scale": self.likelihood_scale,
             "initialization_path": getattr(self, "initialization_path", None),
             "source_color_priors": self.source_color_priors,
-            "extinction": asdict(self.extinction) if self.extinction is not None else None,
+            "extinction": self.extinction.to_config_dict() if self.extinction is not None else None,
+            "fixed_lens_mass": self.fixed_lens_mass,
+            "band_shift_prior": self.band_shift_prior,
         }
         if sampler is not None:
             payload["sampler"] = {
@@ -677,6 +689,7 @@ class MultiBandModel:
         self.prob_model = create_multiband_prob_model(
             bands, shared_params, shared_types,
             SimpleNamespace(likelihood_scale=self.likelihood_scale),
+            fixed_lens_mass=self.fixed_lens_mass,
             band_specific_lens_mass_parameters=self.profiles.band_specific_lens_mass_parameters(),
             **self._chromatic_options(),
         )
@@ -685,13 +698,26 @@ class MultiBandModel:
         return {
             "share_mass_centers": self.profiles.share_mass_centers,
             "source_color_priors": self.source_color_priors,
-            "extinction_peak_prior": self.extinction.peak_av if self.extinction is not None else None,
+            "extinction_peak_prior": (
+                self.extinction.peak_av
+                if isinstance(self.extinction, ExtinctionScreen) else None
+            ),
+            "pixelated_extinction": (
+                self.extinction
+                if isinstance(self.extinction, PixelatedExtinctionMap) else None
+            ),
+            "band_shift_prior": self.band_shift_prior,
         }
 
     @staticmethod
     def _joint_photometry_parameters(parameters):
-        return {name: value for name, value in parameters.items()
-                if name == "extinction_peak_av" or name.endswith("/source_color_scale")}
+        return {
+            name: value for name, value in parameters.items()
+            if name in {"extinction_peak_av", "extinction_av_latent"}
+            or name.endswith("/source_color_scale")
+            or name.endswith("/band_shift_x")
+            or name.endswith("/band_shift_y")
+        }
 
     def initialize(
         self,
@@ -1167,13 +1193,28 @@ class MultiBandModel:
             name: kwargs_by_band[name].get("kwargs_lens_light", [])
             for name in self.observations.band_names
         }
+        current_kwargs = self.prob_model.params2kwargs_by_band(self.initial_parameters)
+        fixed_extinction = (
+            {
+                name: current_kwargs[name]["kwargs_extinction"]
+                for name in self.observations.band_names
+                if "kwargs_extinction" in current_kwargs[name]
+            }
+            if self.extinction is not None else None
+        )
+        warmup_options = self._chromatic_options()
+        warmup_options["band_shift_prior"] = None
+        if fixed_extinction:
+            warmup_options["extinction_peak_prior"] = None
+            warmup_options["pixelated_extinction"] = None
         warmup_model = create_multiband_prob_model(
             self.bands, self.prob_model.lens_mass_params_list,
             self.prob_model.lens_mass_type_list,
             SimpleNamespace(likelihood_scale=self.likelihood_scale),
             fixed_lens_mass_by_band=fixed_mass,
             fixed_lens_light_by_band=fixed_light,
-            **self._chromatic_options(),
+            fixed_extinction_by_band=fixed_extinction or None,
+            **warmup_options,
         )
         warmup = SamplerConfig.svi(
             max_iterations=num_iterations, random_seed=seed,

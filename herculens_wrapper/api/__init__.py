@@ -5,7 +5,7 @@ register_mass_profiles()
 
 from .collections import LensProfileCollection
 from .data import SingleBandData, create_pixel_grids, create_source_arc_mask_from_radius
-from .extinction import ExtinctionScreen
+from .extinction import ExtinctionScreen, PixelatedExtinctionMap, build_bandpass_map
 from .multiband import MultiBandData, MultiBandFitResult, MultiBandModel, MultiBandProfileCollection, MultiBandResultsCombination
 from .models import ModelDefinition
 from .parameters import (
@@ -27,10 +27,10 @@ __all__ = [
     "LightProfile", "MassProfile", "ModelDefinition", "MultiBandData",
     "MultiBandFitResult", "MultiBandModel", "MultiBandProfileCollection",
     "MultiBandResultsCombination", "NFW", "NFWEllipseHalo", "NFWHalo",
-    "Parameter", "PixelatedLensLight", "PixelatedSource", "PointSourceProfile",
+    "Parameter", "PixelatedExtinctionMap", "PixelatedLensLight", "PixelatedSource", "PointSourceProfile",
     "Profile", "ProfileCollection", "SamplerConfig", "Sersic", "SersicEllipse",
     "Shear", "SIE", "SingleBandData", "SingleBandModel", "SingleBandResultsCombination",
-    "SIS", "StellarMassMGE", "analyze_hmc_degeneracies", "compare_hmc_truth",
+    "SIS", "StellarMassMGE", "analyze_hmc_degeneracies", "build_bandpass_map", "compare_hmc_truth",
     "create_pixel_grids", "create_source_arc_mask_from_radius", "detect_gpus", "enclosed_mass_from_kwargs",
     "fit_analytic_pixelated_source", "is_completed_svi_run", "plot_single_band_data",
     "summarize_hmc_lens",

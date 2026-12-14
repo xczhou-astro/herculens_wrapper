@@ -2,7 +2,9 @@
 
 import re
 
+import jax.numpy as jnp
 import numpyro
+import numpyro.distributions as dist
 from herculens.Inference.ProbModel.numpyro import NumpyroModel
 
 from ..models import _pixelated_source_index
@@ -47,10 +49,13 @@ def create_multiband_prob_model(
     fixed_lens_mass=None,
     fixed_lens_mass_by_band=None,
     fixed_lens_light_by_band=None,
+    fixed_extinction_by_band=None,
     band_specific_lens_mass_parameters=None,
     share_mass_centers=False,
     source_color_priors=None,
     extinction_peak_prior=None,
+    pixelated_extinction=None,
+    band_shift_prior=None,
 ):
     """Build a joint likelihood with shared mass shape and per-band mass centres."""
     if not bands:
@@ -67,6 +72,11 @@ def create_multiband_prob_model(
     def is_band_specific(index, key):
         return (index, key) in band_specific
 
+    has_extinction = (
+        extinction_peak_prior is not None
+        or pixelated_extinction is not None
+        or fixed_extinction_by_band is not None
+    )
     holders = []
     band_models = []
     for index, band in enumerate(bands):
@@ -95,11 +105,39 @@ def create_multiband_prob_model(
             kwargs_source_light_fixed=(lambda holder=holder: holder['kwargs_source'])
             if inherit_source else None,
             extra_model_kwargs=(lambda holder=holder: holder['extra_kwargs'])
-            if extinction_peak_prior is not None else None,
+            if has_extinction else None,
         ))
 
-    def extra_kwargs(peak):
-        return {} if extinction_peak_prior is None else {'kwargs_extinction': {'peak_av': peak}}
+    def _shift_kwargs_lens(kwargs_lens, shift_x, shift_y):
+        shifted = []
+        for entry in kwargs_lens:
+            updated = dict(entry)
+            if 'center_x' in updated:
+                updated['center_x'] = updated['center_x'] + shift_x
+            if 'center_y' in updated:
+                updated['center_y'] = updated['center_y'] + shift_y
+            if 'ra_0' in updated:
+                updated['ra_0'] = updated['ra_0'] + shift_x
+            if 'dec_0' in updated:
+                updated['dec_0'] = updated['dec_0'] + shift_y
+            shifted.append(updated)
+        return shifted
+
+    def extra_kwargs(band_name, peak, av_map_2d, shift_x, shift_y):
+        if fixed_extinction_by_band is not None:
+            fixed_ext = fixed_extinction_by_band.get(band_name)
+            return {} if fixed_ext is None else {'kwargs_extinction': fixed_ext}
+        if pixelated_extinction is not None:
+            return {
+                'kwargs_extinction': {
+                    'av_map_2d': av_map_2d,
+                    'shift_x': shift_x,
+                    'shift_y': shift_y,
+                }
+            }
+        if extinction_peak_prior is not None:
+            return {'kwargs_extinction': {'peak_av': peak}}
+        return {}
 
     def scale_source(source, color):
         return [
@@ -227,6 +265,8 @@ def create_multiband_prob_model(
                     order.extend(f'{prefix}ps_{key}_{index}' for key in point_source_model)
             if source_color_priors is not None and band_index > 0:
                 order.append(f'{prefix}source_color_scale')
+            if band_shift_prior is not None and band_index > 0:
+                order.extend([f'{prefix}band_shift_x', f'{prefix}band_shift_y'])
         return order
 
     class MultiBandProbModel(NumpyroModel):
@@ -235,6 +275,14 @@ def create_multiband_prob_model(
             shared_values = None if fixed_mass_mode else _sample_shared_mass_values()
             peak = (None if extinction_peak_prior is None else
                     parameter_value(extinction_peak_prior, 'extinction_peak_av'))
+            av_map_2d = None
+            if pixelated_extinction is not None and fixed_extinction_by_band is None:
+                n_active = pixelated_extinction.n_active_pixels
+                av_latent = numpyro.sample(
+                    'extinction_av_latent',
+                    dist.Normal(jnp.zeros(n_active), jnp.ones(n_active)),
+                )
+                av_map_2d = pixelated_extinction.latent_to_av_map(av_latent)
             reference_source = None
             for index, (band, holder, band_model) in enumerate(zip(bands, holders, band_models)):
                 if fixed_mass_mode:
@@ -244,8 +292,14 @@ def create_multiband_prob_model(
                         kwargs_lens = mass_kwargs_from_params(
                             {}, band, sample_centers=True, shared_values=shared_values,
                         )
+                shift_x, shift_y = 0.0, 0.0
+                if band_shift_prior is not None and index > 0:
+                    with numpyro.handlers.scope(prefix=band['site_prefix']):
+                        shift_x = numpyro.sample('band_shift_x', dist.Normal(0.0, float(band_shift_prior)))
+                        shift_y = numpyro.sample('band_shift_y', dist.Normal(0.0, float(band_shift_prior)))
+                    kwargs_lens = _shift_kwargs_lens(kwargs_lens, shift_x, shift_y)
                 holder['kwargs_lens'] = kwargs_lens
-                holder['extra_kwargs'] = extra_kwargs(peak)
+                holder['extra_kwargs'] = extra_kwargs(band['name'], peak, av_map_2d, shift_x, shift_y)
                 with numpyro.handlers.scope(prefix=band['site_prefix']):
                     if source_color_priors is not None and index > 0:
                         scale = parameter_value(source_color_priors[band['name']], 'source_color_scale')
@@ -258,6 +312,9 @@ def create_multiband_prob_model(
             results = {}
             peak = (None if extinction_peak_prior is None else
                     parameter_value(extinction_peak_prior, 'extinction_peak_av', params))
+            av_map_2d = None
+            if pixelated_extinction is not None and fixed_extinction_by_band is None:
+                av_map_2d = pixelated_extinction.latent_to_av_map(jnp.asarray(params['extinction_av_latent']))
             reference_source = None
             for index, (band, band_model) in enumerate(zip(bands, band_models)):
                 fixed_mass_mode = fixed_lens_mass is not None or fixed_lens_mass_by_band is not None
@@ -271,6 +328,11 @@ def create_multiband_prob_model(
                     for key, value in params.items()
                     if key.startswith(prefix)
                 }
+                shift_x, shift_y = 0.0, 0.0
+                if band_shift_prior is not None and index > 0:
+                    shift_x = band_params.get('band_shift_x', 0.0)
+                    shift_y = band_params.get('band_shift_y', 0.0)
+                    kwargs_lens = _shift_kwargs_lens(kwargs_lens, shift_x, shift_y)
                 inherited_source = None
                 if source_color_priors is not None and index > 0:
                     scale = parameter_value(source_color_priors[band['name']],
@@ -281,7 +343,10 @@ def create_multiband_prob_model(
                 )
                 if index == 0:
                     reference_source = kwargs['kwargs_source']
-                results[band['name']] = {**kwargs, **extra_kwargs(peak)}
+                results[band['name']] = {
+                    **kwargs,
+                    **extra_kwargs(band['name'], peak, av_map_2d, shift_x, shift_y),
+                }
             return results
 
         def params2kwargs(self, params):
