@@ -277,12 +277,10 @@ def create_multiband_prob_model(
                     parameter_value(extinction_peak_prior, 'extinction_peak_av'))
             av_map_2d = None
             if pixelated_extinction is not None and fixed_extinction_by_band is None:
-                n_active = pixelated_extinction.n_active_pixels
-                av_latent = numpyro.sample(
-                    'extinction_av_latent',
-                    dist.Normal(jnp.zeros(n_active), jnp.ones(n_active)),
-                )
-                av_map_2d = pixelated_extinction.latent_to_av_map(av_latent)
+                av_map_2d = pixelated_extinction.sample_av_map()
+                anchor_lp = pixelated_extinction.zero_anchor_log_prob(av_map_2d)
+                if anchor_lp is not None:
+                    numpyro.factor('extinction_zero_anchor', anchor_lp)
             reference_source = None
             for index, (band, holder, band_model) in enumerate(zip(bands, holders, band_models)):
                 if fixed_mass_mode:
@@ -294,9 +292,14 @@ def create_multiband_prob_model(
                         )
                 shift_x, shift_y = 0.0, 0.0
                 if band_shift_prior is not None and index > 0:
+                    shift_sigma = float(band_shift_prior)
+                    shift_bound = 2.0 * shift_sigma
+                    shift_dist = dist.TruncatedNormal(
+                        0.0, shift_sigma, low=-shift_bound, high=shift_bound,
+                    )
                     with numpyro.handlers.scope(prefix=band['site_prefix']):
-                        shift_x = numpyro.sample('band_shift_x', dist.Normal(0.0, float(band_shift_prior)))
-                        shift_y = numpyro.sample('band_shift_y', dist.Normal(0.0, float(band_shift_prior)))
+                        shift_x = numpyro.sample('band_shift_x', shift_dist)
+                        shift_y = numpyro.sample('band_shift_y', shift_dist)
                     kwargs_lens = _shift_kwargs_lens(kwargs_lens, shift_x, shift_y)
                 holder['kwargs_lens'] = kwargs_lens
                 holder['extra_kwargs'] = extra_kwargs(band['name'], peak, av_map_2d, shift_x, shift_y)
@@ -314,7 +317,7 @@ def create_multiband_prob_model(
                     parameter_value(extinction_peak_prior, 'extinction_peak_av', params))
             av_map_2d = None
             if pixelated_extinction is not None and fixed_extinction_by_band is None:
-                av_map_2d = pixelated_extinction.latent_to_av_map(jnp.asarray(params['extinction_av_latent']))
+                av_map_2d = pixelated_extinction.params_to_av_map(params)
             reference_source = None
             for index, (band, band_model) in enumerate(zip(bands, band_models)):
                 fixed_mass_mode = fixed_lens_mass is not None or fixed_lens_mass_by_band is not None

@@ -245,26 +245,55 @@ class ExtinctionScreen:
 
 @dataclass(frozen=True)
 class PixelatedExtinctionMap:
-    """Shared 2D pixelated A_V(x, y) dust map restricted to ``ring_mask``.
+    """Shared 2D pixelated A_V(x, y) dust map.
 
-    Uses a whitened Matérn-3/2 Gaussian Process prior on the active pixels inside
-    ``ring_mask`` mapped through a smooth non-negative softplus transform, then
-    bilinearly interpolated onto each band's (possibly supersampled and
-    astrometrically shifted) image-plane coordinates before PSF convolution.
+    Supports two prior modes:
+    - ``prior_type='matern_fft'`` (default): uses the exact same FFT-based
+      Matérn Gaussian Process (``PowerSpectrum.matern_power_spectrum``) as the
+      pixelated source plane, sampling adaptive ``n_dust_grid``,
+      ``sigma_dust_grid``, ``rho_dust_grid``, and ``pixels_wn_dust_grid`` on
+      the full square ``grid_shape`` image grid with ``positive=True``.
+    - ``prior_type='cholesky'``: legacy real-space Matérn-3/2 Cholesky GP
+      (either full-plane coarse grid or restricted to ``ring_mask``).
+
+    Optional ``zero_anchor_sigma`` (with ``anchor_mask`` or the full grid) adds
+    a smooth soft-minimum prior anchoring the least-extinguished region near
+    ``A_V = 0`` to break the global ``A_V -> A_V + C`` flux-scaling degeneracy.
     """
 
     bandpass: Mapping[str, Sequence[tuple[float, float]]]
     grid_shape: tuple[int, int]
     pixel_scale: float
-    ring_mask: Any
-    corr_length: float = 0.15
+    prior_type: str = "matern_fft"
+    ring_mask: Any = None
+    coarse_grid_shape: tuple[int, int] | None = None
+    anchor_mask: Any = None
+    # FFT Matérn GP hyperparameters (in pixel units, matching source plane)
+    n_value_low: float = 1e-4
+    n_value_high: float = 100.0
+    sigma_low: float = 1e-4
+    sigma_high: float = 5.0
+    rho_low: float = 3.0
+    rho_high: float = 20.0
+    k_zero: float | None = None
+    # Legacy Cholesky GP parameters
+    corr_length: float = 0.40
     av_sigma: float = 1.0
-    av_offset: float = -0.8
+    av_offset: float = -1.5
     softplus_beta: float = 3.0
+    zero_anchor_sigma: float | None = 0.05
+    zero_anchor_tau: float = 15.0
     jitter: float = 1e-4
-    _active_rows: np.ndarray = field(init=False, repr=False)
-    _active_cols: np.ndarray = field(init=False, repr=False)
-    _cholesky: np.ndarray = field(init=False, repr=False)
+    _full_plane: bool = field(init=False, repr=False)
+    _coarse_shape: tuple[int, int] = field(init=False, repr=False)
+    _active_rows: np.ndarray | None = field(init=False, repr=False)
+    _active_cols: np.ndarray | None = field(init=False, repr=False)
+    _anchor_rows: np.ndarray | None = field(init=False, repr=False)
+    _anchor_cols: np.ndarray | None = field(init=False, repr=False)
+    _upsample_rows: np.ndarray | None = field(init=False, repr=False)
+    _upsample_cols: np.ndarray | None = field(init=False, repr=False)
+    _cholesky: np.ndarray | None = field(init=False, repr=False)
+    _k_grid: np.ndarray | None = field(init=False, repr=False)
     _origin_x: float = field(init=False, repr=False)
     _origin_y: float = field(init=False, repr=False)
 
@@ -275,47 +304,182 @@ class PixelatedExtinctionMap:
             raise ValueError("grid_shape must contain positive integers.")
         if not np.isfinite(self.pixel_scale) or self.pixel_scale <= 0:
             raise ValueError("pixel_scale must be positive and finite.")
-        if not np.isfinite(self.corr_length) or self.corr_length <= 0:
-            raise ValueError("corr_length must be positive and finite.")
-        if not np.isfinite(self.av_sigma) or self.av_sigma <= 0:
-            raise ValueError("av_sigma must be positive and finite.")
-        if not np.isfinite(self.softplus_beta) or self.softplus_beta <= 0:
-            raise ValueError("softplus_beta must be positive and finite.")
+        if self.prior_type not in {"matern_fft", "cholesky"}:
+            raise ValueError(f"Unsupported prior_type {self.prior_type!r}; choose 'matern_fft' or 'cholesky'.")
+        if self.zero_anchor_sigma is not None and (
+            not np.isfinite(self.zero_anchor_sigma) or float(self.zero_anchor_sigma) <= 0
+        ):
+            raise ValueError("zero_anchor_sigma must be positive and finite, or None.")
 
-        mask = np.asarray(self.ring_mask, dtype=bool)
-        if mask.shape != (ny, nx):
-            raise ValueError(f"ring_mask shape {mask.shape} does not match grid_shape {(ny, nx)}.")
-        indices = np.argwhere(mask)
-        if indices.shape[0] == 0:
-            raise ValueError("ring_mask must contain at least one active pixel.")
-
-        rows = indices[:, 0].astype(np.int32)
-        cols = indices[:, 1].astype(np.int32)
         origin_x = -0.5 * (nx - 1) * float(self.pixel_scale)
         origin_y = -0.5 * (ny - 1) * float(self.pixel_scale)
-        xs = origin_x + cols * float(self.pixel_scale)
-        ys = origin_y + rows * float(self.pixel_scale)
 
-        dx = xs[:, None] - xs[None, :]
-        dy = ys[:, None] - ys[None, :]
-        dist = np.sqrt(dx * dx + dy * dy)
-        scaled = np.sqrt(3.0) * dist / float(self.corr_length)
-        cov = (1.0 + scaled) * np.exp(-scaled) + float(self.jitter) * np.eye(len(rows))
-        chol = np.linalg.cholesky(cov).astype(np.float32)
+        rows = cols = up_r = up_c = chol = k_grid = None
+        if self.prior_type == "matern_fft":
+            full_plane = True
+            cy, cx = (
+                (ny, nx)
+                if self.coarse_grid_shape is None
+                else (int(self.coarse_grid_shape[0]), int(self.coarse_grid_shape[1]))
+            )
+            if cy != cx:
+                raise ValueError("matern_fft dust grid requires a square grid_shape / coarse_grid_shape.")
+            coarse_shape = (cy, cx)
+            from ._backend.modeling import PowerSpectrum
+            k_grid = np.asarray(PowerSpectrum.K_grid(coarse_shape, scale=1).k, dtype=np.float32)
+            if coarse_shape != (ny, nx):
+                rr = np.linspace(0.0, cy - 1.0, ny, dtype=np.float32)
+                cc = np.linspace(0.0, cx - 1.0, nx, dtype=np.float32)
+                up_r, up_c = np.meshgrid(rr, cc, indexing="ij")
+        else:
+            if not np.isfinite(self.corr_length) or self.corr_length <= 0:
+                raise ValueError("corr_length must be positive and finite.")
+            if not np.isfinite(self.av_sigma) or self.av_sigma <= 0:
+                raise ValueError("av_sigma must be positive and finite.")
+            if not np.isfinite(self.softplus_beta) or self.softplus_beta <= 0:
+                raise ValueError("softplus_beta must be positive and finite.")
+            if self.ring_mask is None:
+                full_plane = True
+                cy, cx = (
+                    (ny, nx)
+                    if self.coarse_grid_shape is None
+                    else (int(self.coarse_grid_shape[0]), int(self.coarse_grid_shape[1]))
+                )
+                if cy <= 1 or cx <= 1:
+                    raise ValueError("coarse_grid_shape entries must be >= 2.")
+                x_coarse = np.linspace(origin_x, -origin_x, cx)
+                y_coarse = np.linspace(origin_y, -origin_y, cy)
+                xx, yy = np.meshgrid(x_coarse, y_coarse)
+                xs, ys = xx.ravel(), yy.ravel()
+                rr = np.linspace(0.0, cy - 1.0, ny, dtype=np.float32)
+                cc = np.linspace(0.0, cx - 1.0, nx, dtype=np.float32)
+                up_r, up_c = np.meshgrid(rr, cc, indexing="ij")
+                coarse_shape = (cy, cx)
+            else:
+                full_plane = False
+                mask = np.asarray(self.ring_mask, dtype=bool)
+                if mask.shape != (ny, nx):
+                    raise ValueError(f"ring_mask shape {mask.shape} does not match grid_shape {(ny, nx)}.")
+                indices = np.argwhere(mask)
+                if indices.shape[0] == 0:
+                    raise ValueError("ring_mask must contain at least one active pixel.")
+                rows = indices[:, 0].astype(np.int32)
+                cols = indices[:, 1].astype(np.int32)
+                xs = origin_x + cols * float(self.pixel_scale)
+                ys = origin_y + rows * float(self.pixel_scale)
+                coarse_shape = (ny, nx)
+
+            dx = xs[:, None] - xs[None, :]
+            dy = ys[:, None] - ys[None, :]
+            dist = np.sqrt(dx * dx + dy * dy)
+            scaled = np.sqrt(3.0) * dist / float(self.corr_length)
+            cov = (1.0 + scaled) * np.exp(-scaled) + float(self.jitter) * np.eye(len(xs))
+            chol = np.linalg.cholesky(cov).astype(np.float32)
+
+        anchor_src = self.anchor_mask if self.anchor_mask is not None else self.ring_mask
+        if anchor_src is not None:
+            amask = np.asarray(anchor_src, dtype=bool)
+            if amask.shape != (ny, nx):
+                raise ValueError(f"anchor_mask shape {amask.shape} does not match grid_shape {(ny, nx)}.")
+            aind = np.argwhere(amask)
+            if aind.shape[0] == 0:
+                raise ValueError("anchor_mask must contain at least one active pixel.")
+            a_rows = aind[:, 0].astype(np.int32)
+            a_cols = aind[:, 1].astype(np.int32)
+        else:
+            a_rows = a_cols = None
 
         object.__setattr__(self, "grid_shape", (ny, nx))
+        object.__setattr__(self, "_full_plane", full_plane)
+        object.__setattr__(self, "_coarse_shape", coarse_shape)
         object.__setattr__(self, "_active_rows", rows)
         object.__setattr__(self, "_active_cols", cols)
+        object.__setattr__(self, "_anchor_rows", a_rows)
+        object.__setattr__(self, "_anchor_cols", a_cols)
+        object.__setattr__(self, "_upsample_rows", up_r)
+        object.__setattr__(self, "_upsample_cols", up_c)
         object.__setattr__(self, "_cholesky", chol)
+        object.__setattr__(self, "_k_grid", k_grid)
         object.__setattr__(self, "_origin_x", origin_x)
         object.__setattr__(self, "_origin_y", origin_y)
 
     @property
     def n_active_pixels(self) -> int:
-        return int(self._active_rows.shape[0])
+        if self.prior_type == "matern_fft":
+            return int(self._coarse_shape[0] * self._coarse_shape[1])
+        return int(self._cholesky.shape[0])
+
+    def _upsample_if_needed(self, av_coarse):
+        if self._coarse_shape == self.grid_shape:
+            return av_coarse
+        import jax.numpy as jnp
+        import jax.scipy.ndimage as jndimage
+
+        return jndimage.map_coordinates(
+            av_coarse,
+            [jnp.asarray(self._upsample_rows), jnp.asarray(self._upsample_cols)],
+            order=1,
+            mode="nearest",
+        )
+
+    def sample_av_map(self):
+        """Sample the 2D A_V(y, x) map inside a NumPyro model."""
+        import jax.numpy as jnp
+        import numpyro
+        import numpyro.distributions as dist
+
+        if self.prior_type == "matern_fft":
+            from ._backend.modeling import PowerSpectrum
+
+            result = PowerSpectrum.matern_power_spectrum(
+                "Dust grid",
+                "dust_grid",
+                jnp.asarray(self._k_grid),
+                k_zero=self.k_zero,
+                n_low=float(self.n_value_low),
+                n_high=float(self.n_value_high),
+                sigma_low=float(self.sigma_low),
+                sigma_high=float(self.sigma_high),
+                rho_low=float(self.rho_low) if self.rho_low is not None else None,
+                rho_high=float(self.rho_high) if self.rho_high is not None else None,
+                positive=True,
+            )
+            return self._upsample_if_needed(result["pixels"])
+
+        n_active = self.n_active_pixels
+        av_latent = numpyro.sample(
+            "extinction_av_latent",
+            dist.Normal(jnp.zeros(n_active), jnp.ones(n_active)),
+        )
+        return self.latent_to_av_map(av_latent)
+
+    def params_to_av_map(self, params: Mapping[str, Any]):
+        """Reconstruct the 2D A_V(y, x) map from a parameter dictionary."""
+        import jax
+        import jax.numpy as jnp
+
+        if self.prior_type == "matern_fft":
+            from ._backend.modeling import PowerSpectrum
+
+            n = jnp.atleast_1d(jnp.asarray(params["n_dust_grid"]))[0]
+            sigma = jnp.atleast_1d(jnp.asarray(params["sigma_dust_grid"]))[0]
+            rho = jnp.atleast_1d(jnp.asarray(params["rho_dust_grid"]))[0]
+            pixels_wn = jnp.asarray(params["pixels_wn_dust_grid"])
+            k = jnp.asarray(self._k_grid, dtype=pixels_wn.dtype)
+            P = PowerSpectrum.P_Matern(k, n, sigma, rho, k_zero=self.k_zero)
+            scale = jnp.sqrt(P)
+            gp = jnp.fft.irfft2(
+                PowerSpectrum.pack_fft_values(pixels_wn * scale),
+                s=scale.shape,
+                norm="ortho",
+            )
+            av_coarse = jax.nn.softplus(100.0 * gp) / 100.0 + 1e-30
+            return self._upsample_if_needed(av_coarse)
+
+        return self.latent_to_av_map(jnp.asarray(params["extinction_av_latent"]))
 
     def latent_to_av_map(self, latent_wn):
-        """Map whitened GP latent vector of shape ``(n_active_pixels,)`` to 2D ``A_V(y, x)``."""
+        """Map whitened Cholesky GP latent vector of shape ``(n_active_pixels,)`` to 2D ``A_V(y, x)``."""
         import jax
         import jax.numpy as jnp
 
@@ -323,8 +487,27 @@ class PixelatedExtinctionMap:
         raw = float(self.av_offset) + float(self.av_sigma) * (chol @ latent_wn)
         beta = float(self.softplus_beta)
         av_active = jax.nn.softplus(beta * raw) / beta
+        if self._full_plane:
+            return self._upsample_if_needed(av_active.reshape(self._coarse_shape))
         av_map = jnp.zeros(self.grid_shape, dtype=av_active.dtype)
         return av_map.at[self._active_rows, self._active_cols].set(av_active)
+
+    def zero_anchor_log_prob(self, av_map_2d):
+        """Smooth soft-minimum prior anchoring the minimum A_V on the ring near 0."""
+        if self.zero_anchor_sigma is None:
+            return None
+        import jax.numpy as jnp
+        from jax.scipy.special import logsumexp
+
+        if self._anchor_rows is not None:
+            vals = av_map_2d[self._anchor_rows, self._anchor_cols]
+        else:
+            vals = av_map_2d.ravel()
+        tau = float(self.zero_anchor_tau)
+        n_vals = float(vals.shape[0])
+        av_softmin = -(logsumexp(-tau * vals) - jnp.log(n_vals)) / tau
+        sigma = float(self.zero_anchor_sigma)
+        return -0.5 * (av_softmin / sigma) ** 2
 
     def normalized_bandpass(self, name):
         import jax.numpy as jnp
@@ -344,17 +527,24 @@ class PixelatedExtinctionMap:
             "origin_x": float(self._origin_x),
             "origin_y": float(self._origin_y),
             "pixel_scale": float(self.pixel_scale),
+            "mode": "nearest" if self._full_plane else "constant",
         }
 
     def to_config_dict(self) -> dict[str, Any]:
         return {
             "kind": "PixelatedExtinctionMap",
+            "prior_type": self.prior_type,
+            "full_plane": bool(self._full_plane),
             "grid_shape": list(self.grid_shape),
+            "coarse_grid_shape": list(self._coarse_shape) if self._full_plane else None,
             "pixel_scale": float(self.pixel_scale),
             "n_active_pixels": self.n_active_pixels,
-            "corr_length": float(self.corr_length),
-            "av_sigma": float(self.av_sigma),
-            "av_offset": float(self.av_offset),
-            "softplus_beta": float(self.softplus_beta),
+            "n_value_low": float(self.n_value_low),
+            "n_value_high": float(self.n_value_high),
+            "sigma_low": float(self.sigma_low),
+            "sigma_high": float(self.sigma_high),
+            "rho_low": self.rho_low,
+            "rho_high": self.rho_high,
+            "zero_anchor_sigma": self.zero_anchor_sigma,
             "bandpass": {k: [list(pair) for pair in v] for k, v in self.bandpass.items()},
         }

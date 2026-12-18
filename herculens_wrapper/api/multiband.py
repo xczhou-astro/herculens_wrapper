@@ -713,7 +713,10 @@ class MultiBandModel:
     def _joint_photometry_parameters(parameters):
         return {
             name: value for name, value in parameters.items()
-            if name in {"extinction_peak_av", "extinction_av_latent"}
+            if name in {
+                "extinction_peak_av", "extinction_av_latent",
+                "n_dust_grid", "rho_dust_grid", "sigma_dust_grid", "pixels_wn_dust_grid",
+            }
             or name.endswith("/source_color_scale")
             or name.endswith("/band_shift_x")
             or name.endswith("/band_shift_y")
@@ -751,6 +754,16 @@ class MultiBandModel:
         from numpyro.infer.util import initialize_model
         info = initialize_model(jax.random.PRNGKey(seed), self.prob_model.model, init_strategy=infer.init_to_median(num_samples=25), validate_grad=False)
         self.initial_parameters = {name: site["value"] for name, site in info.model_trace.items() if site["type"] == "sample" and not site["is_observed"]}
+        if "extinction_av_latent" in self.initial_parameters:
+            import jax.numpy as jnp
+            self.initial_parameters["extinction_av_latent"] = jnp.zeros_like(
+                self.initial_parameters["extinction_av_latent"]
+            )
+        if "pixels_wn_dust_grid" in self.initial_parameters:
+            import jax.numpy as jnp
+            self.initial_parameters["pixels_wn_dust_grid"] = jnp.zeros_like(
+                self.initial_parameters["pixels_wn_dust_grid"]
+            )
         self.initialization_path = None
         self.initialization_paths_by_band = {}
         mass_only_warm_start = init_lens_mass_path is not None

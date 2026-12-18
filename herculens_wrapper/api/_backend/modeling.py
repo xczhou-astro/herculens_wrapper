@@ -2698,7 +2698,8 @@ class LensImageExtension(LensImage):
                     col = (screen['x_eval'] - shift_x - screen['origin_x']) / screen['pixel_scale']
                     row = (screen['y_eval'] - shift_y - screen['origin_y']) / screen['pixel_scale']
                     av_eval = jndimage.map_coordinates(
-                        av_map_2d, [row, col], order=1, mode='constant', cval=0.0,
+                        av_map_2d, [row, col], order=1,
+                        mode=screen.get('mode', 'constant'), cval=0.0,
                     )
                     source_model *= bandpass_transmission_av(
                         av_eval, screen['coefficients'], screen['weights'],

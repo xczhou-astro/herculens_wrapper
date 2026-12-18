@@ -77,6 +77,7 @@ def is_pixelated_latent_site(name: str) -> bool:
         or any(token in site for token in (
             "n_lens_light_grid", "rho_lens_light_grid", "sigma_lens_light_grid",
             "pixels_wn_lens_light", "extinction_av_latent",
+            "n_dust_grid", "rho_dust_grid", "sigma_dust_grid", "pixels_wn_dust_grid",
         ))
     )
 
