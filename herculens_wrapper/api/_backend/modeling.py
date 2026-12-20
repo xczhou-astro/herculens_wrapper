@@ -999,6 +999,7 @@ def create_prob_model(
     background_rms=None,
     background_rms_prior=None,
     extra_model_kwargs=None,
+    extinction=None,
 ):
     noise = Noise(
         nx=image_data.shape[0], ny=image_data.shape[0],
@@ -1462,6 +1463,8 @@ def create_prob_model(
 
             if extra_model_kwargs is not None:
                 model_params.update(extra_model_kwargs())
+            if extinction is not None:
+                model_params.update(extinction.model_kwargs())
             model_image = lens_image.model(**model_params)
             numpyro.deterministic('model_image', model_image)
             if background_rms_prior is not None:
@@ -1792,6 +1795,8 @@ def create_prob_model(
             if len(kwargs_point_source) > 0:
                 kw_model['kwargs_point_source'] = kwargs_point_source
 
+            if extinction is not None:
+                kw_model.update(extinction.model_kwargs(params))
             return kw_model
 
     model_instance = ProbModel()

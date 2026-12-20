@@ -36,11 +36,13 @@ def _smc_bar_a_lambda_over_av(wavelength_um: np.ndarray) -> np.ndarray:
     return np.maximum((0.55 / w) ** 1.2, 0.0)
 
 
-def _mw_a_lambda_over_av(wavelength_um: np.ndarray) -> np.ndarray:
-    """Cardelli, Clayton & Mathis (1989) Milky Way extinction curve A_lambda / A_V (R_V = 3.1)."""
+def _mw_a_lambda_over_av(wavelength_um: np.ndarray, r_v: float = 3.1) -> np.ndarray:
+    """Cardelli, Clayton & Mathis (1989) extinction curve A_lambda / A_V for given R_V."""
     w = np.maximum(np.asarray(wavelength_um, dtype=float), 0.09)
     x = 1.0 / w  # inverse microns
-    rv = 3.1
+    rv = float(r_v)
+    if rv <= 0.0:
+        raise ValueError(f"r_v must be positive, got {r_v!r}.")
     a = np.zeros_like(x)
     b = np.zeros_like(x)
 
@@ -80,7 +82,7 @@ def _mw_a_lambda_over_av(wavelength_um: np.ndarray) -> np.ndarray:
     return np.maximum(a + b / rv, 0.0)
 
 
-def extinction_curve(wavelength_um: np.ndarray, law: str = "calzetti") -> np.ndarray:
+def extinction_curve(wavelength_um: np.ndarray, law: str = "calzetti", *, r_v: float = 3.1) -> np.ndarray:
     """Return A_lambda / A_V for rest-frame wavelengths in microns."""
     key = str(law).strip().lower()
     if key == "calzetti":
@@ -88,7 +90,7 @@ def extinction_curve(wavelength_um: np.ndarray, law: str = "calzetti") -> np.nda
     if key in {"smc", "smc_bar"}:
         return _smc_bar_a_lambda_over_av(wavelength_um)
     if key in {"mw", "ccm", "ccm89"}:
-        return _mw_a_lambda_over_av(wavelength_um)
+        return _mw_a_lambda_over_av(wavelength_um, r_v=r_v)
     raise ValueError(f"Unsupported extinction law {law!r}; choose 'calzetti', 'smc_bar', or 'mw'.")
 
 
@@ -96,6 +98,7 @@ def build_bandpass_map(
     filter_files: Mapping[str, str | Path],
     *,
     law: str = "calzetti",
+    r_v: float = 3.1,
     z_lens: float = 0.0,
     source_beta: float = -1.5,
     n_nodes: int = 24,
@@ -146,7 +149,7 @@ def build_bandpass_map(
             edges = np.linspace(0.0, 1.0, n_nodes + 1)
             nodes_k, nodes_w = [], []
             wave_rest_um = wave_obs_um / (1.0 + float(z_lens))
-            k_full = extinction_curve(wave_rest_um, law=law)
+            k_full = extinction_curve(wave_rest_um, law=law, r_v=r_v)
             for i in range(n_nodes):
                 lo, hi = edges[i], edges[i + 1]
                 mask = (cdf >= lo) & (cdf <= hi if i == n_nodes - 1 else cdf < hi)
@@ -161,7 +164,7 @@ def build_bandpass_map(
             bandpass_map[band] = [(float(k), float(w)) for k, w in zip(nodes_k, w_arr)]
         else:
             wave_rest_um = wave_obs_um / (1.0 + float(z_lens))
-            k_full = extinction_curve(wave_rest_um, law=law)
+            k_full = extinction_curve(wave_rest_um, law=law, r_v=r_v)
             bandpass_map[band] = [(float(k), float(w)) for k, w in zip(k_full, weights)]
     return bandpass_map
 
@@ -191,43 +194,29 @@ def _validate_bandpass(bandpass: Mapping[str, Sequence[tuple[float, float]]]) ->
 
 
 @dataclass(frozen=True)
-class ExtinctionScreen:
-    """Shared image-plane screen, with per-band (A_lambda/A_V, weight) nodes.
-
-    Coordinates and lengths are in arcsec. The position angle is in degrees
-    measured from image +x toward +y. The peak is the lens-rest-frame A_V.
-    Weights may be unnormalized and should include the detector response and
-    an assumed source spectrum. A scalar peak fixes its value.
-    """
-
+class _TemplateExtinctionScreen:
     bandpass: Mapping[str, Sequence[tuple[float, float]]]
     peak_av: float | tuple[float, float]
-    fwhm: float
-    scale_length: float
-    center_x: float = 0.0
-    center_y: float = 0.0
-    angle_deg: float = 0.0
 
     def __post_init__(self):
         peak = np.asarray(self.peak_av, dtype=float)
-        geometry = [self.fwhm, self.scale_length, self.center_x, self.center_y, self.angle_deg]
-        if not np.all(np.isfinite(geometry)) or min(geometry[:2]) <= 0:
-            raise ValueError("The screen requires finite coordinates and positive lengths.")
         if (peak.shape not in ((), (2,)) or not np.isfinite(peak).all()
-                or np.any(peak < 0) or (peak.ndim and peak[0] >= peak[1])):
-            raise ValueError("peak_av must be nonnegative or a pair of increasing nonnegative bounds.")
+                or (peak.ndim and peak[0] >= peak[1])):
+            raise ValueError("peak_av must be finite or a pair of increasing finite bounds.")
         _validate_bandpass(self.bandpass)
 
-    def template(self, x, y):
-        """Return the dimensionless screen on arbitrary image-plane coordinates."""
-        import jax.numpy as jnp
+    def model_kwargs(self, parameters=None):
+        """Resolve the screen amplitude during sampling or deterministic rendering."""
+        if np.ndim(self.peak_av) == 0:
+            peak = float(self.peak_av)
+        elif parameters is None:
+            import numpyro
+            import numpyro.distributions as dist
 
-        angle = np.deg2rad(self.angle_deg)
-        dx, dy = x - self.center_x, y - self.center_y
-        along = np.cos(angle) * dx + np.sin(angle) * dy
-        across = -np.sin(angle) * dx + np.cos(angle) * dy
-        return jnp.exp(-jnp.abs(along) / self.scale_length
-                       - 4 * np.log(2) * (across / self.fwhm)**2)
+            peak = numpyro.sample("extinction_peak_av", dist.Uniform(*self.peak_av))
+        else:
+            peak = parameters["extinction_peak_av"]
+        return {"kwargs_extinction": {"peak_av": peak}}
 
     def normalized_bandpass(self, name):
         import jax.numpy as jnp
@@ -240,7 +229,187 @@ class ExtinctionScreen:
         lens_image.extinction_screen = (self.template(x, y), *self.normalized_bandpass(name))
 
     def to_config_dict(self) -> dict[str, Any]:
-        return {"kind": "ExtinctionScreen", **asdict(self)}
+        return {"kind": type(self).__name__, **asdict(self)}
+
+
+@dataclass(frozen=True)
+class ExtinctionScreen(_TemplateExtinctionScreen):
+    """Shared image-plane screen, with per-band (A_lambda/A_V, weight) nodes.
+
+    Coordinates and lengths are in arcsec. The position angle is in degrees
+    measured from image +x toward +y. The peak is the lens-rest-frame A_V.
+    Weights may be unnormalized and should include the detector response and
+    an assumed source spectrum. A scalar peak fixes its value.
+    For a single effective band, use one node with coefficient and weight
+    both equal to 1 to express the peak directly in observed-band magnitudes.
+    With along_profile="gaussian", scale_length is the along-lane sigma;
+    otherwise it is the exponential e-folding length.
+    """
+
+    fwhm: float
+    scale_length: float
+    center_x: float = 0.0
+    center_y: float = 0.0
+    angle_deg: float = 0.0
+    along_profile: str = "exponential"
+
+    def __post_init__(self):
+        super().__post_init__()
+        geometry = [self.fwhm, self.scale_length, self.center_x, self.center_y, self.angle_deg]
+        if not np.all(np.isfinite(geometry)) or min(geometry[:2]) <= 0:
+            raise ValueError("The screen requires finite coordinates and positive lengths.")
+        if self.along_profile not in {"exponential", "gaussian"}:
+            raise ValueError("along_profile must be 'exponential' or 'gaussian'.")
+        if np.any(np.asarray(self.peak_av) < 0):
+            raise ValueError("peak_av for an absolute extinction screen must be nonnegative.")
+
+    def template(self, x, y):
+        """Return the dimensionless screen on arbitrary image-plane coordinates."""
+        import jax.numpy as jnp
+
+        angle = np.deg2rad(self.angle_deg)
+        dx, dy = x - self.center_x, y - self.center_y
+        along = np.cos(angle) * dx + np.sin(angle) * dy
+        across = -np.sin(angle) * dx + np.cos(angle) * dy
+        along_exponent = (
+            0.5 * (along / self.scale_length)**2 if self.along_profile == "gaussian"
+            else jnp.abs(along) / self.scale_length
+        )
+        return jnp.exp(-along_exponent - 4 * np.log(2) * (across / self.fwhm)**2)
+
+
+@dataclass(frozen=True)
+class RelativeExtinctionScreen(_TemplateExtinctionScreen):
+    """Constant signed extinction inside an image-plane patch relative to its exterior.
+
+    The patch bounds are in arcsec relative to the given center in axes rotated
+    by angle_deg from image +x toward +y. With bandpass coefficient 1, peak_av is
+    the difference in observed-band magnitudes. The exterior defines the source
+    flux normalization.
+    """
+
+    x_bounds: tuple[float, float]
+    y_bounds: tuple[float, float]
+    center_x: float = 0.0
+    center_y: float = 0.0
+    angle_deg: float = 0.0
+
+    def __post_init__(self):
+        super().__post_init__()
+        for bounds in (self.x_bounds, self.y_bounds):
+            if np.shape(bounds) != (2,) or not np.all(np.isfinite(bounds)) or bounds[0] >= bounds[1]:
+                raise ValueError("Patch bounds must be increasing finite coordinate pairs.")
+        if not np.all(np.isfinite([self.center_x, self.center_y, self.angle_deg])):
+            raise ValueError("Patch center and orientation must be finite.")
+
+    def template(self, x, y):
+        x0, x1 = self.x_bounds
+        y0, y1 = self.y_bounds
+        angle = np.deg2rad(self.angle_deg)
+        dx, dy = x - self.center_x, y - self.center_y
+        along = np.cos(angle) * dx + np.sin(angle) * dy
+        across = -np.sin(angle) * dx + np.cos(angle) * dy
+        return (along >= x0) & (along < x1) & (across >= y0) & (across < y1)
+
+
+def build_disc_crossing_masks(
+    grid_shape: tuple[int, int],
+    pixel_scale: float,
+    arc_mask: Any,
+    *,
+    center_x: float,
+    center_y: float,
+    e1: float | None = None,
+    e2: float | None = None,
+    angle_deg: float | None = None,
+    axis_ratio: float | None = None,
+    r_sersic: float = 0.5,
+    minor_scale: float = 1.5,
+    min_half_width: float = 0.18,
+    max_half_width: float = 0.35,
+    off_disc_margin: float = 0.12,
+    major_scale: float = 3.0,
+    min_major_radius: float = 1.5,
+    dilate_active: int = 1,
+    max_face_on_q: float = 0.65,
+) -> dict[str, Any]:
+    """Automatically partition an arc mask into disc-crossing and off-disc regions.
+
+    Uses the foreground disc geometry (either ``(e1, e2)`` or ``(angle_deg, axis_ratio)``
+    plus ``r_sersic``) to define an adaptive disc footprint around the major axis.
+    Active extinction nodes cover only the disc-crossing portion of the arc (with
+    optional dilation for bilinear subpixel interpolation) while strictly excluding
+    the off-disc reference region so off-disc extinction remains identically zero.
+    """
+    from scipy.ndimage import binary_dilation
+
+    ny, nx = int(grid_shape[0]), int(grid_shape[1])
+    if ny <= 0 or nx <= 0:
+        raise ValueError("grid_shape must contain positive integers.")
+    scale = float(pixel_scale)
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("pixel_scale must be positive and finite.")
+    arc = np.asarray(arc_mask, dtype=bool)
+    if arc.shape != (ny, nx):
+        raise ValueError(f"arc_mask shape {arc.shape} does not match grid_shape {(ny, nx)}.")
+
+    if e1 is not None and e2 is not None:
+        e_mag = float(np.hypot(e1, e2))
+        if e_mag >= 1.0:
+            raise ValueError(f"Ellipticity magnitude hypot(e1, e2)={e_mag:.4f} must be < 1.")
+        q = float((1.0 - e_mag) / (1.0 + e_mag))
+        angle = 0.5 * float(np.arctan2(e2, e1))
+        resolved_angle_deg = float(np.rad2deg(angle))
+    elif angle_deg is not None and axis_ratio is not None:
+        q = float(axis_ratio)
+        if not (0.0 < q <= 1.0):
+            raise ValueError(f"axis_ratio must be in (0, 1], got {q}.")
+        resolved_angle_deg = float(angle_deg)
+        angle = float(np.deg2rad(resolved_angle_deg))
+    else:
+        raise ValueError("Provide either (e1, e2) or (angle_deg, axis_ratio).")
+
+    origin_x = -0.5 * (nx - 1) * scale
+    origin_y = -0.5 * (ny - 1) * scale
+    xs = origin_x + np.arange(nx, dtype=float) * scale
+    ys = origin_y + np.arange(ny, dtype=float) * scale
+    x_grid, y_grid = np.meshgrid(xs, ys)
+
+    dx = x_grid - float(center_x)
+    dy = y_grid - float(center_y)
+    cos_a, sin_a = np.cos(angle), np.sin(angle)
+    u = cos_a * dx + sin_a * dy
+    v = -sin_a * dx + cos_a * dy
+
+    half_width = float(np.clip(minor_scale * q * float(r_sersic), min_half_width, max_half_width))
+    major_radius = float(max(major_scale * float(r_sersic), min_major_radius))
+    off_disc_min = float(half_width + off_disc_margin)
+
+    disc_footprint = (np.abs(u) <= major_radius) & (np.abs(v) <= half_width)
+    on_disc_arc = arc & disc_footprint
+    off_disc_arc = arc & (np.abs(v) >= off_disc_min)
+
+    if int(dilate_active) > 0:
+        padded_arc = binary_dilation(
+            arc, structure=np.ones((3, 3), dtype=bool), iterations=int(dilate_active),
+        )
+        padded_band = (np.abs(u) <= major_radius + scale) & (np.abs(v) <= half_width + 0.5 * scale)
+        active_mask = ((padded_arc & padded_band) | on_disc_arc) & ~off_disc_arc
+    else:
+        active_mask = on_disc_arc & ~off_disc_arc
+
+    return {
+        "active_mask": active_mask,
+        "on_disc_arc": on_disc_arc,
+        "off_disc_arc": off_disc_arc,
+        "disc_footprint": disc_footprint,
+        "angle_deg": resolved_angle_deg,
+        "axis_ratio": q,
+        "half_width_arcsec": half_width,
+        "major_radius_arcsec": major_radius,
+        "off_disc_min_arcsec": off_disc_min,
+        "is_face_on": bool(q > max_face_on_q),
+    }
 
 
 @dataclass(frozen=True)
@@ -259,6 +428,10 @@ class PixelatedExtinctionMap:
     Optional ``zero_anchor_sigma`` (with ``anchor_mask`` or the full grid) adds
     a smooth soft-minimum prior anchoring the least-extinguished region near
     ``A_V = 0`` to break the global ``A_V -> A_V + C`` flux-scaling degeneracy.
+    With a Cholesky prior, ``signed=True`` uses a signed relative screen.
+    Inactive nodes in a supplied ``ring_mask`` are fixed to zero.
+    With ``mean_zero_reference=True``, the signed sparse map is referenced to
+    the mean over an active ``anchor_mask``, retaining variation within it.
     """
 
     bandpass: Mapping[str, Sequence[tuple[float, float]]]
@@ -278,12 +451,19 @@ class PixelatedExtinctionMap:
     k_zero: float | None = None
     # Legacy Cholesky GP parameters
     corr_length: float = 0.40
+    corr_length_minor: float | None = None
+    anisotropy_pa_deg: float = 0.0
+    # Edge-preserving Huber-TV regularization parameters (for prior_type='huber_tv')
+    tv_weight: float = 4.0
+    tv_delta: float = 0.08
     av_sigma: float = 1.0
     av_offset: float = -1.5
     softplus_beta: float = 3.0
     zero_anchor_sigma: float | None = 0.05
     zero_anchor_tau: float = 15.0
     jitter: float = 1e-4
+    signed: bool = False
+    mean_zero_reference: bool = False
     _full_plane: bool = field(init=False, repr=False)
     _coarse_shape: tuple[int, int] = field(init=False, repr=False)
     _active_rows: np.ndarray | None = field(init=False, repr=False)
@@ -293,6 +473,8 @@ class PixelatedExtinctionMap:
     _upsample_rows: np.ndarray | None = field(init=False, repr=False)
     _upsample_cols: np.ndarray | None = field(init=False, repr=False)
     _cholesky: np.ndarray | None = field(init=False, repr=False)
+    _tv_edges_i: np.ndarray | None = field(init=False, repr=False)
+    _tv_edges_j: np.ndarray | None = field(init=False, repr=False)
     _k_grid: np.ndarray | None = field(init=False, repr=False)
     _origin_x: float = field(init=False, repr=False)
     _origin_y: float = field(init=False, repr=False)
@@ -304,8 +486,14 @@ class PixelatedExtinctionMap:
             raise ValueError("grid_shape must contain positive integers.")
         if not np.isfinite(self.pixel_scale) or self.pixel_scale <= 0:
             raise ValueError("pixel_scale must be positive and finite.")
-        if self.prior_type not in {"matern_fft", "cholesky"}:
-            raise ValueError(f"Unsupported prior_type {self.prior_type!r}; choose 'matern_fft' or 'cholesky'.")
+        if self.prior_type not in {"matern_fft", "cholesky", "huber_tv"}:
+            raise ValueError(f"Unsupported prior_type {self.prior_type!r}; choose 'matern_fft', 'cholesky', or 'huber_tv'.")
+        if self.signed and self.prior_type != "cholesky":
+            raise ValueError("Signed relative screens require a Cholesky prior.")
+        if self.mean_zero_reference and (
+            not self.signed or self.ring_mask is None or self.anchor_mask is None or self.zero_anchor_sigma is not None
+        ):
+            raise ValueError("A mean-zero reference requires a signed sparse grid, anchor_mask and zero_anchor_sigma=None.")
         if self.zero_anchor_sigma is not None and (
             not np.isfinite(self.zero_anchor_sigma) or float(self.zero_anchor_sigma) <= 0
         ):
@@ -314,7 +502,7 @@ class PixelatedExtinctionMap:
         origin_x = -0.5 * (nx - 1) * float(self.pixel_scale)
         origin_y = -0.5 * (ny - 1) * float(self.pixel_scale)
 
-        rows = cols = up_r = up_c = chol = k_grid = None
+        rows = cols = up_r = up_c = chol = k_grid = tv_i = tv_j = None
         if self.prior_type == "matern_fft":
             full_plane = True
             cy, cx = (
@@ -331,9 +519,40 @@ class PixelatedExtinctionMap:
                 rr = np.linspace(0.0, cy - 1.0, ny, dtype=np.float32)
                 cc = np.linspace(0.0, cx - 1.0, nx, dtype=np.float32)
                 up_r, up_c = np.meshgrid(rr, cc, indexing="ij")
+        elif self.prior_type == "huber_tv":
+            if self.ring_mask is None:
+                raise ValueError("huber_tv prior requires a ring_mask.")
+            if not np.isfinite(self.tv_weight) or self.tv_weight < 0:
+                raise ValueError("tv_weight must be non-negative and finite.")
+            if not np.isfinite(self.tv_delta) or self.tv_delta <= 0:
+                raise ValueError("tv_delta must be positive and finite.")
+            full_plane = False
+            mask = np.asarray(self.ring_mask, dtype=bool)
+            if mask.shape != (ny, nx):
+                raise ValueError(f"ring_mask shape {mask.shape} does not match grid_shape {(ny, nx)}.")
+            indices = np.argwhere(mask)
+            if indices.shape[0] == 0:
+                raise ValueError("ring_mask must contain at least one active pixel.")
+            rows = indices[:, 0].astype(np.int32)
+            cols = indices[:, 1].astype(np.int32)
+            coarse_shape = (ny, nx)
+            idx_map = {(int(r), int(c)): i for i, (r, c) in enumerate(zip(rows, cols))}
+            edges_i, edges_j = [], []
+            for i, (r, c) in enumerate(zip(rows, cols)):
+                for dr, dc in ((0, 1), (1, 0)):
+                    j = idx_map.get((int(r + dr), int(c + dc)))
+                    if j is not None:
+                        edges_i.append(i)
+                        edges_j.append(j)
+            tv_i = np.asarray(edges_i, dtype=np.int32)
+            tv_j = np.asarray(edges_j, dtype=np.int32)
         else:
             if not np.isfinite(self.corr_length) or self.corr_length <= 0:
                 raise ValueError("corr_length must be positive and finite.")
+            if self.corr_length_minor is not None and (
+                not np.isfinite(self.corr_length_minor) or self.corr_length_minor <= 0
+            ):
+                raise ValueError("corr_length_minor must be positive and finite, or None.")
             if not np.isfinite(self.av_sigma) or self.av_sigma <= 0:
                 raise ValueError("av_sigma must be positive and finite.")
             if not np.isfinite(self.softplus_beta) or self.softplus_beta <= 0:
@@ -371,8 +590,16 @@ class PixelatedExtinctionMap:
 
             dx = xs[:, None] - xs[None, :]
             dy = ys[:, None] - ys[None, :]
-            dist = np.sqrt(dx * dx + dy * dy)
-            scaled = np.sqrt(3.0) * dist / float(self.corr_length)
+            if self.corr_length_minor is not None:
+                th = np.deg2rad(float(self.anisotropy_pa_deg))
+                du = dx * np.cos(th) + dy * np.sin(th)
+                dv = -dx * np.sin(th) + dy * np.cos(th)
+                scaled = np.sqrt(3.0) * np.sqrt(
+                    (du / float(self.corr_length)) ** 2 + (dv / float(self.corr_length_minor)) ** 2
+                )
+            else:
+                dist = np.sqrt(dx * dx + dy * dy)
+                scaled = np.sqrt(3.0) * dist / float(self.corr_length)
             cov = (1.0 + scaled) * np.exp(-scaled) + float(self.jitter) * np.eye(len(xs))
             chol = np.linalg.cholesky(cov).astype(np.float32)
 
@@ -384,6 +611,8 @@ class PixelatedExtinctionMap:
             aind = np.argwhere(amask)
             if aind.shape[0] == 0:
                 raise ValueError("anchor_mask must contain at least one active pixel.")
+            if self.mean_zero_reference and np.any(amask & ~np.asarray(self.ring_mask, dtype=bool)):
+                raise ValueError("The reference pixels must be active nodes of the dust grid.")
             a_rows = aind[:, 0].astype(np.int32)
             a_cols = aind[:, 1].astype(np.int32)
         else:
@@ -399,14 +628,199 @@ class PixelatedExtinctionMap:
         object.__setattr__(self, "_upsample_rows", up_r)
         object.__setattr__(self, "_upsample_cols", up_c)
         object.__setattr__(self, "_cholesky", chol)
+        object.__setattr__(self, "_tv_edges_i", tv_i)
+        object.__setattr__(self, "_tv_edges_j", tv_j)
         object.__setattr__(self, "_k_grid", k_grid)
         object.__setattr__(self, "_origin_x", origin_x)
         object.__setattr__(self, "_origin_y", origin_y)
+
+    @classmethod
+    def from_matern_fft(
+        cls,
+        *,
+        bandpass: Mapping[str, Sequence[tuple[float, float]]],
+        grid_shape: tuple[int, int],
+        pixel_scale: float,
+        anchor_mask: Any = None,
+        coarse_grid_shape: tuple[int, int] | None = None,
+        target_coarse_pixel_scale: float = 0.10,
+        rho_arcsec_bounds: tuple[float, float] = (0.15, 1.30),
+        sigma_bounds: tuple[float, float] = (1e-3, 3.0),
+        zero_anchor_sigma: float | None = 0.01,
+        zero_anchor_tau: float = 6.0,
+    ) -> "PixelatedExtinctionMap":
+        """Recommended default: adaptive-hyperparameter FFT Matérn GP dust map.
+
+        Automatically chooses a square coarse grid (around ``target_coarse_pixel_scale``
+        arcsec/pixel when ``coarse_grid_shape`` is omitted) and converts physical
+        ``rho_arcsec_bounds`` into grid-pixel units.
+        """
+        ny, nx = (int(grid_shape[0]), int(grid_shape[1]))
+        if ny != nx:
+            raise ValueError("matern_fft dust grid requires a square grid_shape.")
+        if coarse_grid_shape is None:
+            fov = ny * float(pixel_scale)
+            n_coarse = int(np.clip(round(fov / float(target_coarse_pixel_scale)), 12, ny))
+            coarse_grid_shape = (n_coarse, n_coarse)
+        eff_scale = float(pixel_scale) * (ny / float(coarse_grid_shape[0]))
+        rho_low = max(float(rho_arcsec_bounds[0]) / eff_scale, 0.5)
+        rho_high = max(float(rho_arcsec_bounds[1]) / eff_scale, rho_low + 0.5)
+        return cls(
+            bandpass=bandpass,
+            grid_shape=(ny, nx),
+            pixel_scale=float(pixel_scale),
+            prior_type="matern_fft",
+            coarse_grid_shape=coarse_grid_shape,
+            anchor_mask=anchor_mask,
+            rho_low=rho_low,
+            rho_high=rho_high,
+            sigma_low=float(sigma_bounds[0]),
+            sigma_high=float(sigma_bounds[1]),
+            signed=False,
+            zero_anchor_sigma=zero_anchor_sigma,
+            zero_anchor_tau=float(zero_anchor_tau),
+        )
+
+    @classmethod
+    def from_cholesky(
+        cls,
+        *,
+        bandpass: Mapping[str, Sequence[tuple[float, float]]],
+        grid_shape: tuple[int, int],
+        pixel_scale: float,
+        ring_mask: Any = None,
+        anchor_mask: Any = None,
+        coarse_grid_shape: tuple[int, int] | None = None,
+        corr_length: float = 0.20,
+        corr_length_minor: float | None = None,
+        anisotropy_pa_deg: float = 0.0,
+        av_offset: float = 0.0,
+        av_sigma: float = 0.85,
+        softplus_beta: float = 3.0,
+        zero_anchor_sigma: float | None = 0.01,
+        zero_anchor_tau: float = 6.0,
+    ) -> "PixelatedExtinctionMap":
+        """Construct a non-negative isotropic or anisotropic Matérn-3/2 Cholesky GP dust map."""
+        return cls(
+            bandpass=bandpass,
+            grid_shape=grid_shape,
+            pixel_scale=float(pixel_scale),
+            prior_type="cholesky",
+            ring_mask=ring_mask,
+            anchor_mask=ring_mask if anchor_mask is None else anchor_mask,
+            coarse_grid_shape=coarse_grid_shape,
+            corr_length=float(corr_length),
+            corr_length_minor=corr_length_minor,
+            anisotropy_pa_deg=float(anisotropy_pa_deg),
+            av_offset=float(av_offset),
+            av_sigma=float(av_sigma),
+            softplus_beta=float(softplus_beta),
+            signed=False,
+            zero_anchor_sigma=zero_anchor_sigma,
+            zero_anchor_tau=float(zero_anchor_tau),
+        )
+
+    @classmethod
+    def from_huber_tv(
+        cls,
+        *,
+        bandpass: Mapping[str, Sequence[tuple[float, float]]],
+        grid_shape: tuple[int, int],
+        pixel_scale: float,
+        ring_mask: Any,
+        anchor_mask: Any = None,
+        tv_weight: float = 4.0,
+        tv_delta: float = 0.08,
+        av_offset: float = 0.0,
+        av_sigma: float = 0.85,
+        softplus_beta: float = 3.0,
+        zero_anchor_sigma: float | None = 0.01,
+        zero_anchor_tau: float = 6.0,
+    ) -> "PixelatedExtinctionMap":
+        """Construct a ring-only non-negative dust map with edge-preserving Huber-TV regularization."""
+        return cls(
+            bandpass=bandpass,
+            grid_shape=grid_shape,
+            pixel_scale=float(pixel_scale),
+            prior_type="huber_tv",
+            ring_mask=ring_mask,
+            anchor_mask=ring_mask if anchor_mask is None else anchor_mask,
+            tv_weight=float(tv_weight),
+            tv_delta=float(tv_delta),
+            av_offset=float(av_offset),
+            av_sigma=float(av_sigma),
+            softplus_beta=float(softplus_beta),
+            signed=False,
+            zero_anchor_sigma=zero_anchor_sigma,
+            zero_anchor_tau=float(zero_anchor_tau),
+        )
+
+    @classmethod
+    def from_disc_geometry(
+        cls,
+        bandpass: Mapping[str, Sequence[tuple[float, float]]],
+        grid_shape: tuple[int, int],
+        pixel_scale: float,
+        arc_mask: Any,
+        *,
+        center_x: float,
+        center_y: float,
+        e1: float | None = None,
+        e2: float | None = None,
+        angle_deg: float | None = None,
+        axis_ratio: float | None = None,
+        r_sersic: float = 0.5,
+        corr_length: float = 0.22,
+        av_sigma: float = 0.80,
+        av_offset: float = 0.0,
+        softplus_beta: float = 3.0,
+        reject_face_on: bool = False,
+        return_masks: bool = False,
+        **mask_kwargs: Any,
+    ):
+        """Construct a non-negative disc-crossing extinction map with off-disc fixed to zero."""
+        masks = build_disc_crossing_masks(
+            grid_shape=grid_shape,
+            pixel_scale=pixel_scale,
+            arc_mask=arc_mask,
+            center_x=center_x,
+            center_y=center_y,
+            e1=e1,
+            e2=e2,
+            angle_deg=angle_deg,
+            axis_ratio=axis_ratio,
+            r_sersic=r_sersic,
+            **mask_kwargs,
+        )
+        if reject_face_on and masks["is_face_on"]:
+            raise ValueError(
+                f"Foreground disc is too face-on (q={masks['axis_ratio']:.3f}) for an off-disc zero reference."
+            )
+        if not np.any(masks["active_mask"]):
+            raise ValueError("No arc pixels intersect the inferred foreground disc footprint.")
+        screen = cls(
+            bandpass=bandpass,
+            grid_shape=grid_shape,
+            pixel_scale=pixel_scale,
+            prior_type="cholesky",
+            ring_mask=masks["active_mask"],
+            signed=False,
+            av_offset=av_offset,
+            av_sigma=av_sigma,
+            softplus_beta=softplus_beta,
+            corr_length=corr_length,
+            zero_anchor_sigma=None,
+        )
+        if return_masks:
+            return screen, masks
+        return screen
 
     @property
     def n_active_pixels(self) -> int:
         if self.prior_type == "matern_fft":
             return int(self._coarse_shape[0] * self._coarse_shape[1])
+        if self.prior_type == "huber_tv":
+            return int(self._active_rows.shape[0])
         return int(self._cholesky.shape[0])
 
     def _upsample_if_needed(self, av_coarse):
@@ -451,7 +865,14 @@ class PixelatedExtinctionMap:
             "extinction_av_latent",
             dist.Normal(jnp.zeros(n_active), jnp.ones(n_active)),
         )
-        return self.latent_to_av_map(av_latent)
+        av_map = self.latent_to_av_map(av_latent)
+        if self.prior_type == "huber_tv" and float(self.tv_weight) > 0.0 and self._tv_edges_i.size > 0:
+            vals = av_map[self._active_rows, self._active_cols]
+            diffs = vals[self._tv_edges_i] - vals[self._tv_edges_j]
+            delta = float(self.tv_delta)
+            huber = jnp.sqrt(diffs * diffs + delta * delta) - delta
+            numpyro.factor("extinction_huber_tv", -float(self.tv_weight) * jnp.sum(huber))
+        return av_map
 
     def params_to_av_map(self, params: Mapping[str, Any]):
         """Reconstruct the 2D A_V(y, x) map from a parameter dictionary."""
@@ -479,33 +900,40 @@ class PixelatedExtinctionMap:
         return self.latent_to_av_map(jnp.asarray(params["extinction_av_latent"]))
 
     def latent_to_av_map(self, latent_wn):
-        """Map whitened Cholesky GP latent vector of shape ``(n_active_pixels,)`` to 2D ``A_V(y, x)``."""
+        """Map latent vector of shape ``(n_active_pixels,)`` to 2D ``A_V(y, x)``."""
         import jax
         import jax.numpy as jnp
 
-        chol = jnp.asarray(self._cholesky, dtype=latent_wn.dtype)
-        raw = float(self.av_offset) + float(self.av_sigma) * (chol @ latent_wn)
+        if self.prior_type == "huber_tv":
+            raw = float(self.av_offset) + float(self.av_sigma) * latent_wn
+        else:
+            chol = jnp.asarray(self._cholesky, dtype=latent_wn.dtype)
+            raw = float(self.av_offset) + float(self.av_sigma) * (chol @ latent_wn)
         beta = float(self.softplus_beta)
-        av_active = jax.nn.softplus(beta * raw) / beta
+        av_active = raw if self.signed else jax.nn.softplus(beta * raw) / beta
         if self._full_plane:
             return self._upsample_if_needed(av_active.reshape(self._coarse_shape))
         av_map = jnp.zeros(self.grid_shape, dtype=av_active.dtype)
-        return av_map.at[self._active_rows, self._active_cols].set(av_active)
+        av_map = av_map.at[self._active_rows, self._active_cols].set(av_active)
+        if self.mean_zero_reference:
+            reference = jnp.mean(av_map[self._anchor_rows, self._anchor_cols])
+            av_map = av_map.at[self._active_rows, self._active_cols].add(-reference)
+        return av_map
 
     def zero_anchor_log_prob(self, av_map_2d):
-        """Smooth soft-minimum prior anchoring the minimum A_V on the ring near 0."""
+        """Smooth Boltzmann soft-minimum prior anchoring the minimum A_V on the ring near 0."""
         if self.zero_anchor_sigma is None:
             return None
+        import jax
         import jax.numpy as jnp
-        from jax.scipy.special import logsumexp
 
         if self._anchor_rows is not None:
             vals = av_map_2d[self._anchor_rows, self._anchor_cols]
         else:
             vals = av_map_2d.ravel()
         tau = float(self.zero_anchor_tau)
-        n_vals = float(vals.shape[0])
-        av_softmin = -(logsumexp(-tau * vals) - jnp.log(n_vals)) / tau
+        weights = jax.nn.softmax(-tau * vals)
+        av_softmin = jnp.sum(weights * vals)
         sigma = float(self.zero_anchor_sigma)
         return -0.5 * (av_softmin / sigma) ** 2
 
@@ -530,6 +958,55 @@ class PixelatedExtinctionMap:
             "mode": "nearest" if self._full_plane else "constant",
         }
 
+    @property
+    def latent_sites(self):
+        if self.prior_type in {"cholesky", "huber_tv"}:
+            return ("extinction_av_latent",)
+        return ("n_dust_grid", "sigma_dust_grid", "rho_dust_grid", "pixels_wn_dust_grid")
+
+    def posterior_av_maps(
+        self,
+        posterior_samples: Mapping[str, Any],
+        *,
+        quantiles: Sequence[float] = (0.16, 0.50, 0.84),
+    ) -> dict[str, np.ndarray]:
+        """Reconstruct 2D ``A_V(y, x)`` draws and summary quantiles from SVI/HMC posterior samples."""
+        import jax
+
+        subset = {key: posterior_samples[key] for key in self.latent_sites}
+        draws = np.asarray(jax.jit(jax.vmap(self.params_to_av_map))(subset))
+        q_maps = np.quantile(draws, list(quantiles), axis=0)
+        return {
+            "draws": draws,
+            "quantiles": q_maps,
+            "median": np.median(draws, axis=0),
+            "half68": 0.5 * (np.quantile(draws, 0.84, axis=0) - np.quantile(draws, 0.16, axis=0)),
+        }
+
+    def model_kwargs(self, parameters=None):
+        if parameters is None:
+            import numpyro
+
+            av = self.sample_av_map()
+            anchor = self.zero_anchor_log_prob(av)
+            if anchor is not None:
+                numpyro.factor("extinction_zero_anchor", anchor)
+            return {"kwargs_extinction": {"av_map_2d": av}}
+        return {"kwargs_extinction": {
+            "av_map_2d": self.params_to_av_map(parameters),
+            "latent_parameters": {key: parameters[key] for key in self.latent_sites},
+        }}
+
+    def evaluate_av_map(self, av_map, x, y):
+        """Interpolate the grid onto image-plane coordinates in arcseconds."""
+        from jax.scipy.ndimage import map_coordinates
+
+        row = (y - self._origin_y) / self.pixel_scale
+        col = (x - self._origin_x) / self.pixel_scale
+        return map_coordinates(
+            av_map, [row, col], order=1, mode="nearest" if self._full_plane else "constant", cval=0.0,
+        )
+
     def to_config_dict(self) -> dict[str, Any]:
         return {
             "kind": "PixelatedExtinctionMap",
@@ -545,6 +1022,21 @@ class PixelatedExtinctionMap:
             "sigma_high": float(self.sigma_high),
             "rho_low": self.rho_low,
             "rho_high": self.rho_high,
+            "signed": self.signed,
+            "mean_zero_reference": self.mean_zero_reference,
+            "corr_length": float(self.corr_length),
+            "corr_length_minor": None if self.corr_length_minor is None else float(self.corr_length_minor),
+            "anisotropy_pa_deg": float(self.anisotropy_pa_deg),
+            "tv_weight": float(self.tv_weight),
+            "tv_delta": float(self.tv_delta),
+            "av_sigma": float(self.av_sigma),
+            "av_offset": float(self.av_offset),
+            "softplus_beta": float(self.softplus_beta),
+            "jitter": float(self.jitter),
+            "k_zero": self.k_zero,
             "zero_anchor_sigma": self.zero_anchor_sigma,
+            "zero_anchor_tau": float(self.zero_anchor_tau),
+            "ring_mask": None if self.ring_mask is None else np.asarray(self.ring_mask, dtype=bool).tolist(),
+            "anchor_mask": None if self.anchor_mask is None else np.asarray(self.anchor_mask, dtype=bool).tolist(),
             "bandpass": {k: [list(pair) for pair in v] for k, v in self.bandpass.items()},
         }

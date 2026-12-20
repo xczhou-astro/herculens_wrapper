@@ -11,11 +11,14 @@ import numpy as np
 from types import SimpleNamespace
 
 from herculens_wrapper.api import (
+    ExtinctionScreen,
     LensProfileCollection,
     LightProfile,
     MassProfile,
+    PixelatedExtinctionMap,
     PixelatedLensLight,
     PixelatedSource,
+    RelativeExtinctionScreen,
     PointSourceProfile,
     ProfileCollection,
     SingleBandData,
@@ -31,6 +34,168 @@ from herculens_wrapper.api._logging import (
 
 class _Sampler:
     name = "svi"
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_single_band_extinction_uses_subpixel_transmission_and_restores_peak(tmp_path, relative):
+    """A fitted screen must survive likelihood, component rendering and warm starts."""
+    import jax.numpy as jnp
+
+    data = SingleBandData(image=np.zeros((9, 9)), noise=np.full((9, 9), 0.01),
+                          psf=np.ones((3, 3)) / 9, pixel_scale=0.10)
+    if relative:
+        screen = RelativeExtinctionScreen(
+            bandpass={"VIS": [(1.0, 1.0)]}, peak_av=(-1.6, 1.6),
+            x_bounds=(-0.26, 0.21), y_bounds=(-0.17, 0.35),
+        )
+        peak = -0.6
+    else:
+        screen = ExtinctionScreen(
+            bandpass={"VIS": [(1.0, 1.0)]}, peak_av=(0.0, 1.6), fwhm=0.09,
+            scale_length=0.3, center_y=0.03, angle_deg=31, along_profile="gaussian",
+        )
+        peak = 0.9
+    profiles = LensProfileCollection(
+        lens_light=LightProfile("GAUSSIAN", value={"amp": 1.0, "sigma": 0.2,
+                                                   "center_x": 0.0, "center_y": 0.0}),
+        source_light=PixelatedSource(
+            pixel_grid={"pixel_adaptive_grid": False, "pixel_grid_shape": 7, "grid_shape": (0.8, 0.8)},
+            pixelated_prior={"n_value": 2.0, "sigma_low": 0.005, "sigma_high": 0.1},
+        ),
+    )
+    model = SingleBandModel(observation=data, profiles=profiles, extinction=screen,
+                            numerics={"supersampling_factor": 3})
+    clear_model = SingleBandModel(observation=data, profiles=profiles)
+    assert model.num_sampling_parameters == clear_model.num_sampling_parameters + 1
+    parameters = dict(model.initialize(seed=11))
+    parameters["extinction_peak_av"] = jnp.asarray(peak)
+    result = model.get_results(parameters)
+    kwargs = result.derived["kwargs"]
+    source = model.lens_image.source_surface_brightness(kwargs["kwargs_source"], kwargs["kwargs_lens"])
+    u, v = model.lens_image.ImageNumerics.coordinates_evaluate
+    transmission = 10 ** (-0.4 * peak * screen.template(u, v))
+    expected = model.lens_image.ImageNumerics.re_size_convolve(source * transmission)
+    np.testing.assert_allclose(result.derived["lensed_source"], expected, rtol=1e-6, atol=1e-7)
+    undimmed_kwargs = {key: val for key, val in kwargs.items() if key != "kwargs_extinction"}
+    unattenuated = model.lens_image.model(**undimmed_kwargs, lens_light_add=False)
+    direction = np.sign(peak)
+    assert np.max(direction * np.asarray(unattenuated - expected)) > 1e-4
+    np.testing.assert_allclose(result.derived["lens_light"], model.lens_image.model(
+        **undimmed_kwargs, source_add=False,
+    ))
+    np.testing.assert_allclose(result.derived["model"], model.lens_image.model(**kwargs), rtol=1e-6)
+    saved = model.save_initialization(tmp_path, parameters=parameters)
+    assert json.loads(saved.read_text())["kwargs_extinction"]["peak_av"] == pytest.approx(peak)
+    (tmp_path / "kwargs_result.json").write_text(saved.read_text())
+    reloaded = model.with_fixed()
+    restored = reloaded.load(tmp_path, seed=11)
+    assert float(restored["extinction_peak_av"]) == pytest.approx(peak)
+    original_map = result.get_extinction_map()
+    restored_map = reloaded.get_results(restored).get_extinction_map()
+    assert original_map["extinction_mag"].shape == data.image.shape
+    np.testing.assert_allclose(original_map["transmission"], restored_map["transmission"])
+    np.testing.assert_allclose(original_map["extinction_mag"], peak * screen.template(
+        *model.lens_image.Grid.pixel_coordinates,
+    ), atol=1e-6)
+
+
+def test_signed_pixelated_extinction_keeps_reference_zero_and_restores_latents(tmp_path):
+    mask = np.zeros((9, 9), dtype=bool)
+    mask[3:6, 3:6] = True
+    screen = PixelatedExtinctionMap(
+        bandpass={"VIS": [(1.0, 1.0)]}, grid_shape=mask.shape, pixel_scale=0.1,
+        prior_type="cholesky", ring_mask=mask, av_offset=0, zero_anchor_sigma=None, signed=True,
+    )
+    data = SingleBandData(
+        image=np.zeros(mask.shape), noise=np.full(mask.shape, 0.01), psf=np.ones((3, 3)) / 9, pixel_scale=0.1,
+    )
+    model = SingleBandModel(
+        observation=data, extinction=screen, numerics={"supersampling_factor": 3},
+        profiles=LensProfileCollection(source_light=LightProfile(
+            "GAUSSIAN", value={"amp": 0.2, "sigma": 0.25, "center_x": 0., "center_y": 0.},
+        )),
+    )
+    parameters = dict(model.initialize(seed=13))
+    parameters["extinction_av_latent"] = -np.ones(screen.n_active_pixels)
+    result = model.get_results(parameters)
+    fitted = result.get_extinction_map()
+    assert (fitted["extinction_mag"][mask] < 0).all()
+    assert (fitted["transmission"][mask] > 1).all()
+    np.testing.assert_allclose(fitted["extinction_mag"][~mask], 0, atol=1e-6)
+    saved = model.save_initialization(tmp_path, parameters=parameters)
+    (tmp_path / "kwargs_result.json").write_text(saved.read_text())
+    restored = model.with_fixed()
+    restored.load(tmp_path, seed=21)
+    np.testing.assert_allclose(restored.get_results().get_extinction_map()["transmission"], fitted["transmission"])
+
+
+def test_mean_zero_pixelated_reference_preserves_variation_and_inactive_zeros():
+    import jax.numpy as jnp
+
+    active = np.ones((3, 4), dtype=bool)
+    active[0, 0] = False
+    reference = np.zeros_like(active)
+    reference[1, :2] = True
+    screen = PixelatedExtinctionMap(
+        bandpass={"VIS": [(1., 1.)]}, grid_shape=active.shape, pixel_scale=0.1,
+        prior_type="cholesky", ring_mask=active, signed=True, av_offset=0,
+        anchor_mask=reference, zero_anchor_sigma=None, mean_zero_reference=True,
+    )
+    field = np.asarray(screen.latent_to_av_map(jnp.linspace(-1., 1., screen.n_active_pixels)))
+    np.testing.assert_allclose(field[~active], 0)
+    np.testing.assert_allclose(field[reference].mean(), 0, atol=1e-7)
+    assert np.ptp(field[reference]) > 1e-3
+
+
+def test_from_disc_geometry_isolates_disc_crossing_and_zeros_off_disc():
+    import jax.numpy as jnp
+    from herculens_wrapper.api import build_disc_crossing_masks
+
+    ny, nx = 21, 21
+    scale = 0.1
+    coords = (np.arange(nx) - (nx - 1) / 2) * scale
+    x, y = np.meshgrid(coords, coords)
+    r = np.hypot(x, y)
+    arc = (r >= 0.65) & (r <= 0.95)
+
+    # Horizontal edge-on disc (e1 > 0, e2 = 0 -> angle = 0 deg, q = (1-0.6)/(1+0.6) = 0.25)
+    screen, masks = PixelatedExtinctionMap.from_disc_geometry(
+        bandpass={"VIS": [(1.0, 1.0)]},
+        grid_shape=(ny, nx),
+        pixel_scale=scale,
+        arc_mask=arc,
+        center_x=0.0,
+        center_y=0.0,
+        e1=0.6,
+        e2=0.0,
+        r_sersic=0.5,
+        return_masks=True,
+    )
+    assert not masks["is_face_on"]
+    assert np.isclose(masks["axis_ratio"], 0.25)
+    assert masks["on_disc_arc"].any()
+    assert masks["off_disc_arc"].any()
+    assert not np.any(masks["active_mask"] & masks["off_disc_arc"])
+    assert screen.signed is False
+    assert screen.av_offset == 0.0
+    assert screen.softplus_beta == 3.0
+
+    field = np.asarray(screen.latent_to_av_map(jnp.zeros(screen.n_active_pixels)))
+    assert (field[masks["active_mask"]] > 0.0).all()
+    np.testing.assert_allclose(field[~masks["active_mask"]], 0.0, atol=1e-12)
+    np.testing.assert_allclose(field[masks["off_disc_arc"]], 0.0, atol=1e-12)
+
+    # Face-on disc should be flagged and rejected when reject_face_on=True
+    face_on = build_disc_crossing_masks(
+        (ny, nx), scale, arc, center_x=0.0, center_y=0.0, e1=0.05, e2=0.0, r_sersic=0.5,
+    )
+    assert face_on["is_face_on"]
+    with pytest.raises(ValueError, match="face-on"):
+        PixelatedExtinctionMap.from_disc_geometry(
+            bandpass={"VIS": [(1.0, 1.0)]}, grid_shape=(ny, nx), pixel_scale=scale,
+            arc_mask=arc, center_x=0.0, center_y=0.0, e1=0.05, e2=0.0, r_sersic=0.5,
+            reject_face_on=True,
+        )
 
 
 class _Model:
@@ -1458,3 +1623,79 @@ def test_hmc_hdf5_multi_batch_chain_ordering(tmp_path):
         legacy_samples["lens_theta_E_0"].reshape(num_chains, total_draws_per_chain),
         expected,
     )
+
+
+def test_pixelated_extinction_api_constructors_rv_and_posterior_maps(tmp_path):
+    import jax.numpy as jnp
+    from herculens_wrapper.api import (
+        PixelatedExtinctionMap,
+        build_bandpass_map,
+        extinction_curve,
+    )
+
+    # 1. Variable R_V in CCM89 extinction_curve and build_bandpass_map
+    lam_um = np.array([0.35, 0.55, 1.10])
+    k_18 = extinction_curve(lam_um, law="ccm89", r_v=1.8)
+    k_31 = extinction_curve(lam_um, law="ccm89", r_v=3.1)
+    assert k_18[0] > k_31[0]  # steeper UV for smaller R_V
+    assert np.isclose(k_18[1], 1.0, atol=0.02) and np.isclose(k_31[1], 1.0, atol=0.02)
+    assert k_18[2] < k_31[2]  # steeper drop into NIR for smaller R_V
+
+    f_blue = tmp_path / "F090W.dat"
+    f_red = tmp_path / "F277W.dat"
+    np.savetxt(f_blue, np.column_stack([np.linspace(8000.0, 10000.0, 20), np.ones(20)]))
+    np.savetxt(f_red, np.column_stack([np.linspace(24000.0, 31000.0, 20), np.ones(20)]))
+    bp_18 = build_bandpass_map({"F090W": f_blue, "F277W": f_red}, law="ccm89", r_v=1.8, z_lens=1.535, n_nodes=8)
+    bp_31 = build_bandpass_map({"F090W": f_blue, "F277W": f_red}, law="ccm89", r_v=3.1, z_lens=1.535, n_nodes=8)
+    eff = lambda nodes: sum(k * w for k, w in nodes)
+    assert eff(bp_18["F090W"]) > eff(bp_31["F090W"])
+    assert eff(bp_18["F277W"]) < eff(bp_31["F277W"])
+
+    ring_mask = np.zeros((21, 21), dtype=bool)
+    yy, xx = np.ogrid[:21, :21]
+    rr = np.hypot(xx - 10, yy - 10)
+    ring_mask[(rr >= 4.0) & (rr <= 7.0)] = True
+
+    # 2. Recommended matern_fft constructor + posterior_av_maps
+    s_fft = PixelatedExtinctionMap.from_matern_fft(
+        bandpass=bp_18, grid_shape=(21, 21), pixel_scale=0.06, anchor_mask=ring_mask,
+        coarse_grid_shape=(12, 12),
+    )
+    assert s_fft.prior_type == "matern_fft"
+    assert s_fft.n_active_pixels == 144
+    post_fft = {
+        "n_dust_grid": jnp.array([10.0, 12.0, 14.0]),
+        "sigma_dust_grid": jnp.array([0.4, 0.5, 0.6]),
+        "rho_dust_grid": jnp.array([2.5, 3.0, 3.5]),
+        "pixels_wn_dust_grid": jnp.zeros((3, 12, 12)),
+    }
+    res_fft = s_fft.posterior_av_maps(post_fft)
+    assert res_fft["draws"].shape == (3, 21, 21)
+    assert res_fft["median"].shape == (21, 21)
+    assert np.all(res_fft["draws"] >= 0.0)
+
+    # 3. Anisotropic Cholesky constructor + posterior_av_maps
+    s_aniso = PixelatedExtinctionMap.from_cholesky(
+        bandpass=bp_18, grid_shape=(21, 21), pixel_scale=0.06,
+        ring_mask=ring_mask, corr_length=0.28, corr_length_minor=0.11, anisotropy_pa_deg=-35.0,
+    )
+    assert s_aniso.n_active_pixels == int(ring_mask.sum())
+    assert s_aniso.to_config_dict()["corr_length_minor"] == pytest.approx(0.11)
+    res_aniso = s_aniso.posterior_av_maps({"extinction_av_latent": jnp.zeros((4, s_aniso.n_active_pixels))})
+    assert res_aniso["draws"].shape == (4, 21, 21)
+    assert np.all(res_aniso["median"][~ring_mask] == 0.0)
+
+    # 4. Edge-preserving Huber-TV constructor + latent_sites + model_kwargs + posterior_av_maps
+    s_tv = PixelatedExtinctionMap.from_huber_tv(
+        bandpass=bp_18, grid_shape=(21, 21), pixel_scale=0.06,
+        ring_mask=ring_mask, tv_weight=4.0, tv_delta=0.08,
+    )
+    assert s_tv.latent_sites == ("extinction_av_latent",)
+    assert s_tv.n_active_pixels == int(ring_mask.sum())
+    cfg = s_tv.to_config_dict()
+    assert cfg["prior_type"] == "huber_tv" and cfg["tv_weight"] == pytest.approx(4.0)
+    mk = s_tv.model_kwargs({"extinction_av_latent": jnp.zeros(s_tv.n_active_pixels)})
+    assert mk["kwargs_extinction"]["av_map_2d"].shape == (21, 21)
+    res_tv = s_tv.posterior_av_maps({"extinction_av_latent": jnp.zeros((4, s_tv.n_active_pixels))})
+    assert res_tv["median"].shape == (21, 21)
+    assert np.all(res_tv["median"][~ring_mask] == 0.0)

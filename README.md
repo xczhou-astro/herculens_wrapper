@@ -928,6 +928,107 @@ result = model.get_results(random_seed=42)
 
 如果给出包含多个 `run_i` 的目录，`load()` 会选择最高 likelihood 的 run。
 
+### 单波段尘埃屏与像素化源
+
+`SingleBandModel` 可以与 `PixelatedSource` 一起使用 `ExtinctionScreen`。
+尘埃屏位于像平面，乘在已透镜化的背景源上，然后计算 PSF 卷积和前景透镜光。
+尘埃屏的形状和位置由输入指定。`peak_av` 传标量时固定峰值，传上下限时由 SVI 联合推断峰值和源光。
+使用单节点 `(1.0, 1.0)` 时，峰值以观测波段的星等表示。
+
+```python
+from herculens_wrapper.api import ExtinctionScreen, SamplerConfig, SingleBandModel
+
+screen = ExtinctionScreen(
+    bandpass={"VIS": [(1.0, 1.0)]},
+    peak_av=(0.0, 3.0),
+    center_x=0.0425,
+    center_y=-0.0626,
+    angle_deg=119.56,
+    fwhm=0.224,
+    scale_length=1.2,
+    along_profile="gaussian",
+)
+model = SingleBandModel(
+    profiles=profiles,  # LensProfileCollection with PixelatedSource
+    observation=data,
+    extinction=screen,
+    numerics={"supersampling_factor": 4},
+)
+result = model.run(SamplerConfig.svi(max_iterations=2200, num_particles=2), save_path="vis_svi")
+result.output(include_corner=False)
+extinction_mag = result.get_extinction_map()["extinction_mag"]
+```
+
+当尘埃屏只定义一个波段时，模型自动选用该波段。定义多个波段时，通过 `extinction_band` 指定。
+`angle_deg` 从像平面 `+x` 朝 `+y` 计，长度以角秒表示。
+`extinction_map.fits` 包含原生像素中心处的卷积前消光和 `TRANSMISSION` 扩展。
+未被弧覆盖的区域由输入尘埃模板和拟合峰值给出。
+
+从本仓库目录运行 [VIS 模拟脚本](scripts/fit_vis_dust_svi.py)。
+
+```bash
+python scripts/fit_vis_dust_svi.py --out ../euclid_disc_refit/wrapper_svi_vis
+python scripts/fit_vis_dust_svi.py --free-mass --cases 10 --out ../euclid_disc_refit/wrapper_svi_vis_free_mass
+python scripts/fit_vis_dust_svi.py --free-mass --ignore-dust --cases 10 --out ../euclid_disc_refit/wrapper_svi_vis_free_mass_no_dust
+```
+
+默认使用工作区已有的模拟 FITS 和 COOLEST 模型，路径也可通过 `--mock` 和 `--coolest` 指定。
+第一条命令固定输入质量模型，拟合三组图像。第二条命令允许质量尺度、椭率、中心和外剪切变化，密度斜率固定为 2。
+第三条命令对同一张 1.0 mag 模拟图关闭尘埃屏，保留第二条命令的质量参数设置。
+汇总 JSON 中的星等是注入实验参考视线 A 上的 `A_VIS`，它等于屏峰值乘以该位置的模板值。
+
+相对消光可以用 `RelativeExtinctionScreen` 表示。给定像平面弧段的矩形边界和有效波段，拟合弧段内外的消光差。区域外定义零点，`peak_av` 允许正负值。例子中的长度单位为角秒，消光单位为 VIS mag。
+
+```python
+from herculens_wrapper.api import RelativeExtinctionScreen
+
+relative = RelativeExtinctionScreen(
+    bandpass={"VIS": [(1.0, 1.0)]},
+    peak_av=(-1.5, 1.5),
+    x_bounds=(-0.45, 0.45),
+    y_bounds=(0.40, 1.10),
+)
+```
+
+把 `relative` 传给 `SingleBandModel(extinction=relative, ...)`。区域边界在 PSF 卷积前应用，背景源仍然由所有像共享。
+
+二维模型可以通过 `SingleBandModel(extinction=PixelatedExtinctionMap(...))` 使用。
+`prior_type="cholesky"` 配合 `signed=True` 可以拟合有符号的相对消光；
+`ring_mask` 选取原生 (x,y) 网格上的自由节点，其余节点固定为零。
+若盘外节点已作为零点，设 `zero_anchor_sigma=None`。在亚像素网格上做线性插值并应用透射率，然后卷积 PSF。
+若希望区内所有像素都有可变相对消光值，可以用 `mean_zero_reference=True`，并给出包含于 `ring_mask` 的 `anchor_mask`。参考节点的平均值固定为零，各个节点仍可变化。
+
+### 像素化尘埃图（单波段与多波段推荐 API）
+
+`PixelatedExtinctionMap` 提供 4 个便捷构造器和统一的 `posterior_av_maps(...)` 后验提取接口，同时支持在 `build_bandpass_map(..., law="ccm89", r_v=...)` 与 `extinction_curve(..., r_v=...)` 中自定义 CCM89 的 $R_V$：
+
+```python
+from herculens_wrapper.api import PixelatedExtinctionMap, build_bandpass_map
+
+# 1. 基于真实滤光片曲线和透镜红移构建通带积分消光系数（支持任意 CCM89 R_V）
+bandpass = build_bandpass_map(
+    {"F090W": "F090W.dat", "F115W": "F115W.dat", "F150W": "F150W.dat", "F277W": "F277W.dat"},
+    law="ccm89", r_v=1.8, z_lens=1.535,
+)
+
+# 2. 推荐默认：自适应超参数 FFT Matérn GP（自动学习相关长度 rho 与幅度 sigma）
+screen = PixelatedExtinctionMap.from_matern_fft(
+    bandpass=bandpass, grid_shape=(41, 41), pixel_scale=0.06, anchor_mask=ring_mask,
+)
+
+# 其他可选像素化尘埃先验：
+# - 环内各向同性 / 各向异性 Cholesky Matérn-3/2 GP：
+#   PixelatedExtinctionMap.from_cholesky(..., ring_mask=ring_mask, corr_length=0.28, corr_length_minor=0.11, anisotropy_pa_deg=-35.0)
+# - 环内保边 Huber-TV 正则：
+#   PixelatedExtinctionMap.from_huber_tv(..., ring_mask=ring_mask, tv_weight=4.0, tv_delta=0.08)
+# - 自动盘面穿盘区非负 Cholesky GP（适用于清晰侧向/倾斜盘）：
+#   PixelatedExtinctionMap.from_disc_geometry(ring_mask=ring_mask, disc_center=(x0, y0), disc_e1=e1, disc_e2=e2, disc_r_eff=re, ...)
+
+# 3. 统一提取 SVI/HMC 后验的 2D A_V(y, x) 地图（中位数、68% 区间、逐样本 draws）
+av_post = screen.posterior_av_maps(posterior_samples)
+av_median, av_half68 = av_post["median"], av_post["half68"]
+```
+
 ## 7. SVI
 
 ### 单次 SVI

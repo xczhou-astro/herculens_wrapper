@@ -743,7 +743,7 @@ class SamplerConfig:
         num_particles: int = 10,
         random_seed: int = 42,
     ) -> "SamplerConfig":
-        """Configure NumPyro SVI for a parametric single-band model."""
+        """Configure NumPyro SVI for parametric or pixelated models."""
         if loss_kind not in {"trace_elbo", "trace_meanfield_elbo"}:
             raise ValueError("loss_kind must be 'trace_elbo' or 'trace_meanfield_elbo'.")
         if num_particles < 1:
@@ -1148,6 +1148,31 @@ class FitResult:
         if model.prob_model is None:
             raise RuntimeError("Call build() before creating result visualizations.")
         return model.prob_model.params2kwargs(self.parameters)
+
+    def get_extinction_map(self) -> dict[str, Any]:
+        """Evaluate the fitted screen at native image pixel centres before PSF."""
+        from .extinction import PixelatedExtinctionMap, bandpass_transmission_av
+
+        model = self._require_model()
+        screen = getattr(model, "extinction", None)
+        if screen is None:
+            raise RuntimeError("This fit has no extinction screen.")
+        band = model.extinction_band
+        x, y = model.lens_image.Grid.pixel_coordinates
+        kwargs = self._kwargs_result()["kwargs_extinction"]
+        if isinstance(screen, PixelatedExtinctionMap):
+            av = screen.evaluate_av_map(kwargs["av_map_2d"], x, y)
+            metadata = {}
+        else:
+            peak = float(kwargs["peak_av"])
+            av = peak * screen.template(x, y)
+            metadata = {"peak_av": peak}
+        transmission = np.asarray(bandpass_transmission_av(av, *screen.normalized_bandpass(band)))
+        return {
+            "band": band, **metadata,
+            "extinction_mag": -2.5 * np.log10(np.maximum(transmission, np.finfo(transmission.dtype).tiny)),
+            "transmission": transmission,
+        }
 
     def get_source_plane(self) -> dict[str, Any]:
         """Return reconstructed source pixels and their source-plane geometry.
@@ -1701,6 +1726,22 @@ class FitResult:
             "metrics": directory / "metrics.json",
             "kwargs_result": kwargs_result_path,
         }
+        if getattr(model, "extinction", None) is not None:
+            from astropy.io import fits
+
+            extinction = self.get_extinction_map()
+            primary = fits.PrimaryHDU(extinction["extinction_mag"])
+            primary.header["BUNIT"] = "mag"
+            primary.header["BAND"] = extinction["band"]
+            if "peak_av" in extinction:
+                primary.header["PEAKAV"] = extinction["peak_av"]
+            primary.header["PIXSCALE"] = (model.data.pixel_scale, "arcsec per pixel")
+            primary.header.add_history("Band extinction at image pixel centres before PSF convolution.")
+            map_path = directory / "extinction_map.fits"
+            fits.HDUList([primary, fits.ImageHDU(extinction["transmission"], name="TRANSMISSION")]).writeto(
+                map_path, overwrite=True, checksum=True,
+            )
+            files["extinction_map"] = map_path
 
         history = self.loss_history
         if history is not None:

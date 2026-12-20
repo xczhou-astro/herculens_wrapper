@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from .collections import LensProfileCollection
 from .data import SingleBandData
+from .extinction import ExtinctionScreen, PixelatedExtinctionMap, RelativeExtinctionScreen
 from ._logging import RunContext, execution_metadata, format_configuration, logged_model_run
 from .models import ModelDefinition, count_physical_parameters
 from .samplers import FitResult, SamplerConfig, SingleBandResultsCombination, _validate_hmc_batch_size
@@ -109,6 +110,8 @@ class SingleBandModel:
     """Config-free, immediately built controller for a single band."""
     def __init__(self, *, profiles: LensProfileCollection, observation: SingleBandData,
                  numerics: Mapping[str, Any] | None = None,
+                 extinction: ExtinctionScreen | RelativeExtinctionScreen | PixelatedExtinctionMap | None = None,
+                 extinction_band: str | None = None,
                  source_grid_scale: float = 1.0,
                  likelihood_scale: float = 1.0,
                  cosmology: str | Any = "Planck18",
@@ -119,6 +122,16 @@ class SingleBandModel:
             raise TypeError("profiles must be a LensProfileCollection.")
         if not isinstance(observation, SingleBandData):
             raise TypeError("observation must be a SingleBandData instance.")
+        if extinction is not None and not isinstance(extinction, (ExtinctionScreen, RelativeExtinctionScreen, PixelatedExtinctionMap)):
+            raise TypeError("Single-band extinction requires a supported analytic or pixelated screen.")
+        if extinction is None and extinction_band is not None:
+            raise ValueError("extinction_band requires an extinction screen.")
+        if extinction is not None:
+            if extinction_band is None and len(extinction.bandpass) == 1:
+                extinction_band = next(iter(extinction.bandpass))
+            if extinction_band not in extinction.bandpass:
+                raise ValueError("Select an extinction_band present in the screen's bandpass.")
+        self.extinction, self.extinction_band = extinction, extinction_band
         self.profiles, self.observation = profiles, observation
         self.data = observation
         self.definition: ModelDefinition = profiles.as_definition()
@@ -198,6 +211,9 @@ class SingleBandModel:
                 "random_seed": sampler.random_seed,
                 "options": sampler.options,
             }
+        if self.extinction is not None:
+            payload["extinction"] = self.extinction.to_config_dict()
+            payload["extinction_band"] = self.extinction_band
         return payload
 
     def describe(self, *, sampler: SamplerConfig | None = None) -> str:
@@ -216,6 +232,12 @@ class SingleBandModel:
             numerics=deepcopy(self.numerics),
             source_grid_scale=self.source_grid_scale,
             likelihood_scale=self.likelihood_scale,
+            extinction=self.extinction,
+            extinction_band=self.extinction_band,
+            cosmology=self.cosmology,
+            z_lens=self.z_lens,
+            z_source=self.z_source,
+            deflection_scaling_convention=self.deflection_scaling_convention,
         )
 
     def load(
@@ -476,7 +498,7 @@ class SingleBandModel:
             return int(sum(np.asarray(value).size for value in self.initial_parameters.values()))
         from ._backend.priors import is_sampled_prior, sampled_prior_size
         _, parameter_lists = self.definition.as_dicts()
-        return sum(
+        sampled_profiles = sum(
             sampled_prior_size(prior)
             for component in parameter_lists.values()
             for profile in component
@@ -485,6 +507,12 @@ class SingleBandModel:
             if is_sampled_prior(prior)
             and not (isinstance(prior, (list, tuple)) and len(prior) == 4 and prior[0] == "correlated")
         )
+        if isinstance(self.extinction, PixelatedExtinctionMap):
+            n_hyperparameters = 3 if self.extinction.prior_type == "matern_fft" else 0
+            return sampled_profiles + self.extinction.n_active_pixels + n_hyperparameters
+        sampled_extinction = self.extinction is not None and np.ndim(self.extinction.peak_av) != 0
+        return sampled_profiles + int(sampled_extinction)
+
     def _get_multiplane_info(self) -> dict[str, Any] | None:
         mass_profiles = list(self.profiles.lens_mass or [])
         lens_light_profiles = list(self.profiles.lens_light or [])
@@ -604,6 +632,11 @@ class SingleBandModel:
                 **dict(point_source_solver or {}),
             }
         multiplane_info = self._get_multiplane_info()
+        if self.extinction is not None:
+            if multiplane_info is not None or type_list.get("point_source_type_list"):
+                raise ValueError("Single-band extinction currently requires an extended, single-plane source.")
+            if not type_list.get("source_light_type_list"):
+                raise ValueError("Single-band extinction requires a source-light profile.")
         self.lens_image = create_lens_image(
             param_list, type_list, self.data.likelihood_image,
             self.data.likelihood_noise, self.data.psf, self.data.pixel_scale,
@@ -615,6 +648,8 @@ class SingleBandModel:
             background_rms=self.data.background_rms,
             multiplane_info=multiplane_info,
         )
+        if self.extinction is not None:
+            self.extinction.attach(self.extinction_band, self.lens_image)
         self.prob_model = create_prob_model(
             param_list, type_list, self.lens_image, self.data.likelihood_image,
             self.data.likelihood_noise, likelihood_mask=self.data.likelihood_mask,
@@ -622,6 +657,7 @@ class SingleBandModel:
             exposure_time=self.data.exposure_time,
             background_rms=self.data.background_rms,
             background_rms_prior=self.data.background_rms_prior,
+            extinction=self.extinction,
         )
 
     def _declared_pixelated_lens_light_path(self) -> Path | None:
@@ -923,6 +959,23 @@ class SingleBandModel:
                 baseline_params=initial if uses_median_warm_start else None,
                 require_requested_components=not uses_median_warm_start,
             )
+            if restore_components is None and self.extinction is not None:
+                from ._backend.modeling import load_kwargs_init_json
+
+                saved = load_kwargs_init_json(self.initialization_path).get("kwargs_extinction", {})
+                if isinstance(self.extinction, PixelatedExtinctionMap):
+                    latents = saved.get("latent_parameters", {})
+                    if all(key in latents and np.shape(latents[key]) == np.shape(initial[key])
+                           for key in self.extinction.latent_sites):
+                        initial.update({key: np.asarray(latents[key]) for key in self.extinction.latent_sites})
+                elif "extinction_peak_av" in initial and saved.get("peak_av") is not None:
+                    peak = saved["peak_av"]
+                    low, high = self.extinction.peak_av
+                    if not low <= peak <= high:
+                        raise ValueError("Saved extinction peak falls outside the declared bounds.")
+                    initial["extinction_peak_av"] = np.clip(
+                        peak, np.nextafter(float(low), float(high)), np.nextafter(float(high), float(low)),
+                    )
             pixelated_lens_indices = [
                 index for index, profile_type in enumerate(type_list.get("lens_light_type_list", []))
                 if profile_type == "PIXELATED"
@@ -1043,6 +1096,9 @@ class SingleBandModel:
                 "mask": _array_digest(self.data.likelihood_mask),
             },
         }
+        if self.extinction is not None:
+            model_payload["extinction"] = self.extinction.to_config_dict()
+            model_payload["extinction_band"] = self.extinction_band
         encoded = json.dumps(model_payload, sort_keys=True, default=_json_value).encode()
         return {
             "format_version": 1,
@@ -1294,6 +1350,8 @@ class SingleBandModel:
                 "profiles": self.profiles.with_fixed(),
                 "observation": deepcopy(self.observation),
                 "numerics": deepcopy(self.numerics),
+                "extinction": self.extinction,
+                "extinction_band": self.extinction_band,
                 "source_grid_scale": self.source_grid_scale,
                 "likelihood_scale": self.likelihood_scale,
                 "cosmology": self.cosmology,
