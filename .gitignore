@@ -40,7 +40,8 @@ results
 
 docs/
 test_herculens/
-tests
+tests/
+scripts/
 
 examples
 sky_workbench
