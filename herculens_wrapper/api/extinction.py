@@ -36,13 +36,10 @@ def _smc_bar_a_lambda_over_av(wavelength_um: np.ndarray) -> np.ndarray:
     return np.maximum((0.55 / w) ** 1.2, 0.0)
 
 
-def _mw_a_lambda_over_av(wavelength_um: np.ndarray, r_v: float = 3.1) -> np.ndarray:
-    """Cardelli, Clayton & Mathis (1989) extinction curve A_lambda / A_V for given R_V."""
+def _ccm89_ab(wavelength_um: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Cardelli, Clayton & Mathis (1989) a(x), b(x) arrays where A_lambda/A_V = a + b / R_V."""
     w = np.maximum(np.asarray(wavelength_um, dtype=float), 0.09)
     x = 1.0 / w  # inverse microns
-    rv = float(r_v)
-    if rv <= 0.0:
-        raise ValueError(f"r_v must be positive, got {r_v!r}.")
     a = np.zeros_like(x)
     b = np.zeros_like(x)
 
@@ -79,6 +76,15 @@ def _mw_a_lambda_over_av(wavelength_um: np.ndarray, r_v: float = 3.1) -> np.ndar
         a[m_uv] = 1.752 - 0.316 * xu - 0.104 / ((xu - 4.67) ** 2 + 0.341) + fa
         b[m_uv] = -3.090 + 1.825 * xu + 1.206 / ((xu - 4.62) ** 2 + 0.263) + fb
 
+    return a, b
+
+
+def _mw_a_lambda_over_av(wavelength_um: np.ndarray, r_v: float = 3.1) -> np.ndarray:
+    """Cardelli, Clayton & Mathis (1989) extinction curve A_lambda / A_V for given R_V."""
+    rv = float(r_v)
+    if rv <= 0.0:
+        raise ValueError(f"r_v must be positive, got {r_v!r}.")
+    a, b = _ccm89_ab(wavelength_um)
     return np.maximum(a + b / rv, 0.0)
 
 
@@ -167,6 +173,66 @@ def build_bandpass_map(
             k_full = extinction_curve(wave_rest_um, law=law, r_v=r_v)
             bandpass_map[band] = [(float(k), float(w)) for k, w in zip(k_full, weights)]
     return bandpass_map
+
+
+def build_ccm89_ab_bandpass_map(
+    filter_files: Mapping[str, str | Path],
+    *,
+    z_lens: float = 0.0,
+    source_beta: float = -1.5,
+    n_nodes: int = 24,
+) -> dict[str, list[tuple[float, float, float]]]:
+    """Compute photon-weighted ``(a_i, b_i, weight_i)`` CCM89 quadrature nodes per band.
+
+    Allows sampling ``R_V`` as a continuous free parameter via
+    ``A_lambda / A_V = max(a_i + b_i / R_V, 0)``.
+    """
+    if n_nodes < 1:
+        raise ValueError("n_nodes must be at least 1.")
+    ab_map: dict[str, list[tuple[float, float, float]]] = {}
+    for band, path in filter_files.items():
+        data = np.loadtxt(Path(path).expanduser(), comments="#")
+        if data.ndim != 2 or data.shape[1] < 2:
+            raise ValueError(f"{band}: expected 2-column filter table in {path}.")
+        wave, thru = np.asarray(data[:, 0], dtype=float), np.asarray(data[:, 1], dtype=float)
+        order = np.argsort(wave)
+        wave, thru = wave[order], np.maximum(thru[order], 0.0)
+        wave_obs_um = wave * 1e-4 if float(np.median(wave)) > 50.0 else wave
+        peak = float(np.max(thru))
+        if peak <= 0:
+            raise ValueError(f"{band}: filter throughput in {path} is non-positive.")
+        valid = thru >= 1e-3 * peak
+        wave_obs_um, thru = wave_obs_um[valid], thru[valid]
+
+        ref_w = float(np.median(wave_obs_um))
+        dlam = np.array([1.0]) if len(wave_obs_um) == 1 else np.gradient(wave_obs_um)
+        weights = thru * ((wave_obs_um / ref_w) ** (float(source_beta) + 1.0)) * np.maximum(dlam, 0.0)
+        total_w = float(np.sum(weights))
+        if total_w <= 0:
+            raise ValueError(f"{band}: integrated filter weight is non-positive.")
+        weights /= total_w
+
+        wave_rest_um = wave_obs_um / (1.0 + float(z_lens))
+        a_full, b_full = _ccm89_ab(wave_rest_um)
+        if len(wave_obs_um) > n_nodes:
+            cdf = np.cumsum(weights)
+            edges = np.linspace(0.0, 1.0, n_nodes + 1)
+            nodes_a, nodes_b, nodes_w = [], [], []
+            for i in range(n_nodes):
+                lo, hi = edges[i], edges[i + 1]
+                mask = (cdf >= lo) & (cdf <= hi if i == n_nodes - 1 else cdf < hi)
+                if not np.any(mask):
+                    continue
+                w_bin = float(np.sum(weights[mask]))
+                nodes_a.append(float(np.sum(weights[mask] * a_full[mask]) / w_bin))
+                nodes_b.append(float(np.sum(weights[mask] * b_full[mask]) / w_bin))
+                nodes_w.append(w_bin)
+            w_arr = np.asarray(nodes_w, dtype=float)
+            w_arr /= w_arr.sum()
+            ab_map[band] = [(float(a), float(b), float(w)) for a, b, w in zip(nodes_a, nodes_b, w_arr)]
+        else:
+            ab_map[band] = [(float(a), float(b), float(w)) for a, b, w in zip(a_full, b_full, weights)]
+    return ab_map
 
 
 def bandpass_transmission(peak_av, template, coefficients, weights):
@@ -464,6 +530,8 @@ class PixelatedExtinctionMap:
     jitter: float = 1e-4
     signed: bool = False
     mean_zero_reference: bool = False
+    r_v_prior: tuple[float, float] | None = None
+    ccm89_ab_bandpass: Mapping[str, Sequence[tuple[float, float, float]]] | None = None
     _full_plane: bool = field(init=False, repr=False)
     _coarse_shape: tuple[int, int] = field(init=False, repr=False)
     _active_rows: np.ndarray | None = field(init=False, repr=False)
@@ -648,6 +716,8 @@ class PixelatedExtinctionMap:
         sigma_bounds: tuple[float, float] = (1e-3, 3.0),
         zero_anchor_sigma: float | None = 0.01,
         zero_anchor_tau: float = 6.0,
+        r_v_prior: tuple[float, float] | None = None,
+        ccm89_ab_bandpass: Mapping[str, Sequence[tuple[float, float, float]]] | None = None,
     ) -> "PixelatedExtinctionMap":
         """Recommended default: adaptive-hyperparameter FFT Matérn GP dust map.
 
@@ -679,6 +749,8 @@ class PixelatedExtinctionMap:
             signed=False,
             zero_anchor_sigma=zero_anchor_sigma,
             zero_anchor_tau=float(zero_anchor_tau),
+            r_v_prior=r_v_prior,
+            ccm89_ab_bandpass=ccm89_ab_bandpass,
         )
 
     @classmethod
@@ -699,6 +771,8 @@ class PixelatedExtinctionMap:
         softplus_beta: float = 3.0,
         zero_anchor_sigma: float | None = 0.01,
         zero_anchor_tau: float = 6.0,
+        r_v_prior: tuple[float, float] | None = None,
+        ccm89_ab_bandpass: Mapping[str, Sequence[tuple[float, float, float]]] | None = None,
     ) -> "PixelatedExtinctionMap":
         """Construct a non-negative isotropic or anisotropic Matérn-3/2 Cholesky GP dust map."""
         return cls(
@@ -718,6 +792,8 @@ class PixelatedExtinctionMap:
             signed=False,
             zero_anchor_sigma=zero_anchor_sigma,
             zero_anchor_tau=float(zero_anchor_tau),
+            r_v_prior=r_v_prior,
+            ccm89_ab_bandpass=ccm89_ab_bandpass,
         )
 
     @classmethod
@@ -736,6 +812,8 @@ class PixelatedExtinctionMap:
         softplus_beta: float = 3.0,
         zero_anchor_sigma: float | None = 0.01,
         zero_anchor_tau: float = 6.0,
+        r_v_prior: tuple[float, float] | None = None,
+        ccm89_ab_bandpass: Mapping[str, Sequence[tuple[float, float, float]]] | None = None,
     ) -> "PixelatedExtinctionMap":
         """Construct a ring-only non-negative dust map with edge-preserving Huber-TV regularization."""
         return cls(
@@ -753,6 +831,8 @@ class PixelatedExtinctionMap:
             signed=False,
             zero_anchor_sigma=zero_anchor_sigma,
             zero_anchor_tau=float(zero_anchor_tau),
+            r_v_prior=r_v_prior,
+            ccm89_ab_bandpass=ccm89_ab_bandpass,
         )
 
     @classmethod
@@ -996,6 +1076,27 @@ class PixelatedExtinctionMap:
             "av_map_2d": self.params_to_av_map(parameters),
             "latent_parameters": {key: parameters[key] for key in self.latent_sites},
         }}
+
+    def sample_r_v(self):
+        """Sample global CCM89 R_V if ``r_v_prior`` is configured."""
+        if self.r_v_prior is None:
+            return None
+        import numpyro
+        import numpyro.distributions as dist
+
+        lo, hi = float(self.r_v_prior[0]), float(self.r_v_prior[1])
+        return numpyro.sample("extinction_r_v", dist.Uniform(lo, hi))
+
+    def bandpass_coefficients_for_rv(self, band_name: str, r_v):
+        """Evaluate CCM89 A_lambda/A_V quadrature coefficients for a given R_V in JAX."""
+        import jax.numpy as jnp
+
+        if self.ccm89_ab_bandpass is None or band_name not in self.ccm89_ab_bandpass:
+            raise KeyError(f"ccm89_ab_bandpass missing band {band_name!r} for free R_V sampling.")
+        abw = np.asarray(self.ccm89_ab_bandpass[band_name], dtype=float)
+        a_arr = jnp.asarray(abw[:, 0])
+        b_arr = jnp.asarray(abw[:, 1])
+        return jnp.maximum(a_arr + b_arr / r_v, 0.0)
 
     def evaluate_av_map(self, av_map, x, y):
         """Interpolate the grid onto image-plane coordinates in arcseconds."""

@@ -2706,8 +2706,9 @@ class LensImageExtension(LensImage):
                         av_map_2d, [row, col], order=1,
                         mode=screen.get('mode', 'constant'), cval=0.0,
                     )
+                    coeffs = kwargs_extinction.get('coefficients', screen['coefficients'])
                     source_model *= bandpass_transmission_av(
-                        av_eval, screen['coefficients'], screen['weights'],
+                        av_eval, coeffs, screen['weights'],
                     )
                 else:
                     template, coefficients, weights = screen

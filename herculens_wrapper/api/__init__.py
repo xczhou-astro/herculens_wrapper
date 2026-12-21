@@ -7,7 +7,7 @@ from .collections import LensProfileCollection
 from .data import SingleBandData, create_pixel_grids, create_source_arc_mask_from_radius
 from .extinction import (
     ExtinctionScreen, PixelatedExtinctionMap, RelativeExtinctionScreen,
-    build_bandpass_map, build_disc_crossing_masks, extinction_curve,
+    build_bandpass_map, build_ccm89_ab_bandpass_map, build_disc_crossing_masks, extinction_curve,
 )
 from .multiband import MultiBandData, MultiBandFitResult, MultiBandModel, MultiBandProfileCollection, MultiBandResultsCombination
 from .models import ModelDefinition
@@ -33,7 +33,7 @@ __all__ = [
     "Parameter", "PixelatedExtinctionMap", "PixelatedLensLight", "PixelatedSource", "PointSourceProfile",
     "Profile", "ProfileCollection", "SamplerConfig", "Sersic", "SersicEllipse",
     "Shear", "SIE", "SingleBandData", "SingleBandModel", "SingleBandResultsCombination",
-    "SIS", "StellarMassMGE", "analyze_hmc_degeneracies", "build_bandpass_map", "build_disc_crossing_masks", "compare_hmc_truth",
+    "SIS", "StellarMassMGE", "analyze_hmc_degeneracies", "build_bandpass_map", "build_ccm89_ab_bandpass_map", "build_disc_crossing_masks", "compare_hmc_truth",
     "create_pixel_grids", "create_source_arc_mask_from_radius", "detect_gpus", "enclosed_mass_from_kwargs",
     "extinction_curve", "fit_analytic_pixelated_source", "is_completed_svi_run", "plot_single_band_data",
     "summarize_hmc_lens",
