@@ -1657,6 +1657,10 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
         k for k in init_params
         if local_site_name(k) in ('n_source_grid', 'rho_source_grid', 'sigma_source_grid')
     ]
+    vars_dust_power = [
+        k for k in init_params
+        if local_site_name(k) in ('n_dust_grid', 'rho_dust_grid', 'sigma_dust_grid')
+    ]
     vars_lens_light_hmc = [
         k for k in init_params if local_site_name(k).startswith('lens_light_')
     ]
@@ -1669,7 +1673,10 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
             and not local_site_name(k).startswith('lens_light_')
         )
     ]
-    vars_other = [k for k in init_params.keys() if k not in vars_pixel + vars_power + vars_lens_light_hmc + vars_mass]
+    vars_other = [
+        k for k in init_params.keys()
+        if k not in vars_pixel + vars_power + vars_dust_power + vars_lens_light_hmc + vars_mass
+    ]
     vars_other = [k for k in vars_other if k != 'pixels_source_grid']
 
     def component_group(name):
@@ -1677,8 +1684,9 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
         return scope, int(local_name.rsplit('_', 1)[-1])
     
     print(f"[hmc] Grouped parameters for Gibbs-within-HMC sampling:")
-    print(f"  Pixelated source: {vars_pixel}")
-    print(f"  Matérn power spectrum: {vars_power}")
+    print(f"  Pixelated fields (source/dust): {vars_pixel}")
+    print(f"  Source Matérn power spectrum: {vars_power}")
+    print(f"  Dust Matérn power spectrum: {vars_dust_power}")
     print(f"  Lens light: {vars_lens_light_hmc}")
     print(f"  Lens mass: {vars_mass}")
     print(f"  Other parameters: {vars_other}")
@@ -1717,24 +1725,27 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
               f'devices={chain_transform.devices}. Progress bars are disabled for this mode.')
 
     # Gibbs needs two non-empty conditional blocks.  With a fixed lens mass
-    # there is only the light/source block, for which ordinary joint NUTS is
-    # the correct and simpler kernel.
+    # there is only the light/source/extinction block, for which ordinary joint
+    # NUTS is the correct and simpler kernel.
+    vars_non_mass = vars_pixel + vars_power + vars_dust_power + vars_lens_light_hmc + vars_other
     use_joint_nuts = (
         bool(getattr(args, 'disable_gibbs', False))
         or not vars_mass
-        or not (vars_pixel + vars_power + vars_lens_light_hmc + vars_other)
+        or not vars_non_mass
     )
 
     if use_joint_nuts:
         if not vars_mass:
             print("[hmc] Lens mass is fixed; running joint NUTS for remaining free parameters.")
-        elif not (vars_pixel + vars_power + vars_lens_light_hmc + vars_other):
+        elif not vars_non_mass:
             print("[hmc] Only lens-mass parameters are free; running joint NUTS.")
         else:
             print("[hmc] Gibbs sampling is disabled. Running joint NUTS sampler...")
         dense_mass_blocks = []
         if vars_power:
             dense_mass_blocks.append(tuple(vars_power))
+        if vars_dust_power:
+            dense_mass_blocks.append(tuple(vars_dust_power))
             
         from collections import defaultdict
         
@@ -1764,10 +1775,12 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
         if requested_num_chains > 1 and requested_chain_method == 'parallel':
             print('[hmc] Running Gibbs-within-HMC chains in parallel across JAX devices.')
         # Set up inner kernels
-        # Kernel 1: NUTS for source pixels, Matérn, lens light, and other variables
+        # Kernel 1: NUTS for source/dust pixels, Matérn hyperparameters, lens light, and other variables
         dense_mass_blocks_1 = []
         if vars_power:
             dense_mass_blocks_1.append(tuple(vars_power))
+        if vars_dust_power:
+            dense_mass_blocks_1.append(tuple(vars_dust_power))
             
         # Group lens light parameters by component index
         from collections import defaultdict
@@ -1809,7 +1822,7 @@ def run_hmc(prob_model, args, init_params, init_params_path=None, batch_diagnost
         outer_kernel = MultiHMCGibbs(
             inner_kernels,
             gibbs_sites_list=[
-                vars_pixel + vars_power + vars_lens_light_hmc + vars_other,
+                vars_non_mass,
                 vars_mass
             ],
         )
