@@ -280,13 +280,16 @@ def load_named_arrays_fits(path):
 
 def kwargs_best_to_json_pixelated_npy(
     kwargs_best, save_path, type_list, 
-    pixels_filename='kwargs_source_pixels.fits',
-    pixels_wn_filename='kwargs_source_pixels_wn.fits',
+    pixels_filename='modeling_result.fits',
+    pixels_wn_filename='modeling_result.fits',
     lens_light_pixels_prefix='kwargs_lens_light_pixels',
     save_pixel_arrays=True,
     references_already_saved=False,
-    pixels_hdu=0,
-    pixels_wn_hdu=0,
+    pixels_hdu='SOURCE_PLANE_MEDIAN',
+    pixels_wn_hdu='SOURCE_PIXELS_WN',
+    extinction_filename='modeling_result.fits',
+    extinction_av_hdu='DUST_MAP_MEDIAN',
+    extinction_wn_hdu='DUST_PIXELS_WN',
 ):
     import copy
     out = copy.deepcopy(kwargs_best)
@@ -362,4 +365,41 @@ def kwargs_best_to_json_pixelated_npy(
                 }
             updated[index] = values
         out['kwargs_lens_light'] = updated
+
+    ext = out.get('kwargs_extinction')
+    if isinstance(ext, dict):
+        ext_out = {}
+        if 'av_map_2d' in ext and ext['av_map_2d'] is not None:
+            ext_out['av_map_2d'] = {
+                '_format': 'pixelated_extinction_fits',
+                'file': extinction_filename,
+                **({} if extinction_av_hdu in (0, 'PRIMARY', None) else {'hdu': extinction_av_hdu}),
+                '_unit': 'mag',
+            }
+        latents = ext.get('latent_parameters')
+        if isinstance(latents, dict):
+            for k, v in latents.items():
+                if v is None:
+                    ext_out[k] = None
+                    continue
+                arr = np.asarray(v)
+                if arr.ndim == 0 or (arr.ndim == 1 and arr.size == 1):
+                    ext_out[k] = float(arr.reshape(()))
+                elif k == 'pixels_wn_dust_grid':
+                    ext_out[k] = {
+                        '_format': 'pixelated_extinction_fits',
+                        'file': extinction_filename,
+                        **({} if extinction_wn_hdu in (0, 'PRIMARY', None) else {'hdu': extinction_wn_hdu}),
+                    }
+                else:
+                    ext_out[k] = {
+                        '_format': 'pixelated_extinction_fits',
+                        'file': extinction_filename,
+                        'hdu': f'EXTINCTION_{k.upper()}'[:68],
+                    }
+        for k, v in ext.items():
+            if k in {'av_map_2d', 'latent_parameters'}:
+                continue
+            ext_out[k] = v
+        out['kwargs_extinction'] = ext_out
     return out

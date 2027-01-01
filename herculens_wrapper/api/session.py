@@ -964,10 +964,18 @@ class SingleBandModel:
 
                 saved = load_kwargs_init_json(self.initialization_path).get("kwargs_extinction", {})
                 if isinstance(self.extinction, PixelatedExtinctionMap):
-                    latents = saved.get("latent_parameters", {})
-                    if all(key in latents and np.shape(latents[key]) == np.shape(initial[key])
-                           for key in self.extinction.latent_sites):
-                        initial.update({key: np.asarray(latents[key]) for key in self.extinction.latent_sites})
+                    latents = saved.get("latent_parameters", saved)
+                    if all(
+                        key in latents
+                        and np.asarray(latents[key]).size == np.asarray(initial[key]).size
+                        for key in self.extinction.latent_sites
+                    ):
+                        initial.update({
+                            key: np.asarray(
+                                latents[key], dtype=np.asarray(initial[key]).dtype,
+                            ).reshape(np.asarray(initial[key]).shape)
+                            for key in self.extinction.latent_sites
+                        })
                 elif "extinction_peak_av" in initial and saved.get("peak_av") is not None:
                     peak = saved["peak_av"]
                     low, high = self.extinction.peak_av

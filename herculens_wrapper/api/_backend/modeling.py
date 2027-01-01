@@ -1058,14 +1058,16 @@ def create_prob_model(
                         os.path.abspath(str(init_params_path))
                     )
                     npy_name = ks[pixelated_source_index]['pixels'].get('file')
+                    npy_hdu = ks[pixelated_source_index]['pixels'].get('hdu', 0)
                     npy_path = os.path.join(init_dir, npy_name)
                     ks0 = dict(ks[pixelated_source_index])
                     from .storage import load_array_file
-                    ks0['pixels'] = load_array_file(npy_path)
+                    ks0['pixels'] = load_array_file(npy_path, hdu=npy_hdu)
                     if 'pixels_wn' in ks0 and isinstance(ks0['pixels_wn'], dict) and ks0['pixels_wn'].get('_format') in {'pixelated_pixels_fits', 'pixelated_pixels_npy'}:
                         npy_wn_name = ks0['pixels_wn'].get('file')
+                        npy_wn_hdu = ks0['pixels_wn'].get('hdu', 0)
                         npy_wn_path = os.path.join(init_dir, npy_wn_name)
-                        ks0['pixels_wn'] = load_array_file(npy_wn_path)
+                        ks0['pixels_wn'] = load_array_file(npy_wn_path, hdu=npy_wn_hdu)
                     ks = list(ks)
                     ks[pixelated_source_index] = ks0
                     init_info['kwargs_source'] = ks
@@ -1855,7 +1857,15 @@ def load_kwargs_init_json(init_params_path):
                 if not filename:
                     raise ValueError(f"Pixelated lens-light {key!r} stub has no file entry in {path!r}.")
                 from .storage import load_array_file
-                values[key] = load_array_file(os.path.join(run_dir, filename))
+                values[key] = load_array_file(os.path.join(run_dir, filename), hdu=stub.get('hdu', 0))
+    ext = result.get('kwargs_extinction')
+    if isinstance(ext, dict):
+        from .storage import load_array_file
+        for key, stub in list(ext.items()):
+            if isinstance(stub, dict) and stub.get('_format') in {'pixelated_extinction_fits', 'pixelated_pixels_fits', 'pixelated_pixels_npy'}:
+                filename = stub.get('file')
+                if filename:
+                    ext[key] = load_array_file(os.path.join(run_dir, filename), hdu=stub.get('hdu', 0))
     return result
 
 
@@ -2254,14 +2264,16 @@ def get_init_params(
                 and ks[pixelated_source_index]['pixels'].get('_format') in {'pixelated_pixels_fits', 'pixelated_pixels_npy'}
             ):
                 npy_name = ks[pixelated_source_index]['pixels'].get('file')
+                npy_hdu = ks[pixelated_source_index]['pixels'].get('hdu', 0)
                 npy_path = os.path.join(init_dir, npy_name)
                 ks0 = dict(ks[pixelated_source_index])
                 from .storage import load_array_file
-                ks0['pixels'] = load_array_file(npy_path)
+                ks0['pixels'] = load_array_file(npy_path, hdu=npy_hdu)
                 if 'pixels_wn' in ks0 and isinstance(ks0['pixels_wn'], dict) and ks0['pixels_wn'].get('_format') in {'pixelated_pixels_fits', 'pixelated_pixels_npy'}:
                     npy_wn_name = ks0['pixels_wn'].get('file')
+                    npy_wn_hdu = ks0['pixels_wn'].get('hdu', 0)
                     npy_wn_path = os.path.join(init_dir, npy_wn_name)
-                    ks0['pixels_wn'] = load_array_file(npy_wn_path)
+                    ks0['pixels_wn'] = load_array_file(npy_wn_path, hdu=npy_wn_hdu)
                 ks = list(ks)
                 ks[pixelated_source_index] = ks0
                 init_info['kwargs_source'] = ks

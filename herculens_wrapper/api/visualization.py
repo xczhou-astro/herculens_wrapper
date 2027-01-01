@@ -185,3 +185,160 @@ def plot_multiband_data(
         )
     _finish_observation_plot(figure, save_path)
     return figure, axes
+
+
+
+def plot_modeling_result(
+    run_dir: str | Path,
+    *,
+    pixel_scale: float | None = None,
+    scale: PlotScale = "log",
+    residual_vis_max: float = 0.0,
+    show_dust: bool = True,
+    save_path: str | Path | None = None,
+):
+    """Render a standalone composite figure purely from ``modeling_result.fits``.
+
+    Matches ``composite.png`` styling (``twilight`` colormap, ``bwr`` residual
+    with colorbar, and ``reduced χ²`` from sibling ``metrics.json`` when
+    available). When ``show_dust=False`` or ``DUST_MAP_MEDIAN`` is absent,
+    falls back to the exact 2x3 ``composite.png`` layout; otherwise appends a
+    third row with ``Dust Map Median``, ``Dust Lower 1σ``, and ``Dust Upper 1σ``.
+    """
+    import json
+    from astropy.io import fits
+    from ._backend.plotting import _norm_from_plot_scale
+
+    root = Path(run_dir)
+    fits_path = root if root.is_file() else root / "modeling_result.fits"
+    if not fits_path.is_file():
+        raise FileNotFoundError(f"modeling_result.fits not found at {fits_path}")
+
+    with fits.open(fits_path, memmap=False) as hdul:
+        names = {hdu.name.upper(): hdu for hdu in hdul[1:] if hdu.data is not None}
+        data = np.asarray(names["IMAGE_DATA"].data, dtype=float)
+        noise = np.asarray(names["NOISE_MAP"].data, dtype=float)
+        model = np.asarray((names.get("MODEL_MEDIAN") or names["MEDIAN_MODEL"]).data, dtype=float)
+        lens_light = np.asarray((names.get("LENS_LIGHT_MEDIAN") or names["LENS_LIGHT"]).data, dtype=float)
+        ring = np.asarray(names["RING_MEDIAN"].data, dtype=float) if "RING_MEDIAN" in names else (model - lens_light)
+        src_hdu = names.get("SOURCE_PLANE_MEDIAN") or names.get("SOURCE_PLANE")
+        source = np.asarray(src_hdu.data, dtype=float) if src_hdu is not None else None
+        src_x = np.asarray(names["SOURCE_X"].data, dtype=float) if "SOURCE_X" in names else None
+        src_y = np.asarray(names["SOURCE_Y"].data, dtype=float) if "SOURCE_Y" in names else None
+        mask = np.asarray(names["SOURCE_ARC_MASK"].data, dtype=bool) if "SOURCE_ARC_MASK" in names else None
+        dust_med = np.asarray(names["DUST_MAP_MEDIAN"].data, dtype=float) if "DUST_MAP_MEDIAN" in names else None
+        dust_lo = np.asarray(names["DUST_MAP_LOWER"].data, dtype=float) if "DUST_MAP_LOWER" in names else None
+        dust_hi = np.asarray(names["DUST_MAP_UPPER"].data, dtype=float) if "DUST_MAP_UPPER" in names else None
+        if pixel_scale is None:
+            dust_hdr = names["DUST_MAP_MEDIAN"].header if "DUST_MAP_MEDIAN" in names else None
+            pixel_scale = float(dust_hdr["PIXSCALE"]) if (dust_hdr is not None and "PIXSCALE" in dust_hdr) else 0.03
+
+    resid = (model - data) / noise
+    reduced_chi2 = None
+    metrics_path = fits_path.parent / "metrics.json"
+    if metrics_path.is_file():
+        try:
+            mdata = json.loads(metrics_path.read_text())
+            val = mdata.get("REDUCED_CHI2_MEDIAN", mdata.get("REDUCED_CHI2"))
+            if val is not None:
+                reduced_chi2 = float(val)
+        except Exception:
+            pass
+    if reduced_chi2 is None:
+        reduced_chi2 = float(np.nanmean(resid ** 2))
+
+    has_dust_row = bool(show_dust and dust_med is not None)
+    nrows = 3 if has_dust_row else 2
+    fig, axes = plt.subplots(nrows, 3, figsize=(18, 10 if nrows == 2 else 14.5))
+
+    ext = _extent(data.shape, pixel_scale)
+    subtracted = data - lens_light
+    norm_data, _ = _norm_from_plot_scale(scale, data)
+    norm_model, _ = _norm_from_plot_scale(scale, model)
+    norm_sub, _ = _norm_from_plot_scale("linear", subtracted)
+    norm_ring, _ = _norm_from_plot_scale("linear", ring)
+    norm_src = _norm_from_plot_scale("linear", source)[0] if source is not None else None
+
+    def _overlay_mask(ax):
+        if mask is not None:
+            ax.contour(mask.astype(float), levels=[0.5], colors="lime", linewidths=1.0, extent=ext)
+
+    axes[0, 0].imshow(data, origin="lower", extent=ext, cmap="twilight", norm=norm_data)
+    _overlay_mask(axes[0, 0])
+    axes[0, 0].set_title("Data")
+
+    axes[0, 1].imshow(model, origin="lower", extent=ext, cmap="twilight", norm=norm_model)
+    _overlay_mask(axes[0, 1])
+    axes[0, 1].set_title("Model")
+
+    vmax_res = float(residual_vis_max) if residual_vis_max > 0.0 else float(np.nanmax(np.abs(resid)))
+    im2 = axes[0, 2].imshow(resid, origin="lower", extent=ext, cmap="bwr", vmin=-vmax_res, vmax=vmax_res)
+    _overlay_mask(axes[0, 2])
+    axes[0, 2].set_title(fr"Residual (reduced $\chi^2$ = {reduced_chi2:.2f})")
+    plt.colorbar(im2, ax=axes[0, 2], label="(model - data) / noise")
+
+    axes[1, 0].imshow(subtracted, origin="lower", extent=ext, cmap="twilight", norm=norm_sub)
+    _overlay_mask(axes[1, 0])
+    axes[1, 0].set_title("Data - Lens Light")
+
+    axes[1, 1].imshow(ring, origin="lower", extent=ext, cmap="twilight", norm=norm_ring)
+    _overlay_mask(axes[1, 1])
+    axes[1, 1].set_title("Lensed Source")
+
+    if source is not None:
+        src_ext = (
+            [float(src_x.min()), float(src_x.max()), float(src_y.min()), float(src_y.max())]
+            if (src_x is not None and src_y is not None) else None
+        )
+        axes[1, 2].imshow(source, origin="lower", extent=src_ext, cmap="twilight", norm=norm_src)
+        axes[1, 2].axhline(0, color="gray", lw=0.8, ls=":", alpha=0.6)
+        axes[1, 2].axvline(0, color="gray", lw=0.8, ls=":", alpha=0.6)
+        if src_ext is not None:
+            axes[1, 2].set_xlim(src_ext[0], src_ext[1])
+            axes[1, 2].set_ylim(src_ext[2], src_ext[3])
+        axes[1, 2].set_title("Source")
+    else:
+        axes[1, 2].axis("off")
+
+    for ax in axes.ravel()[:5]:
+        ax.set_xlim(ext[0], ext[1])
+        ax.set_ylim(ext[2], ext[3])
+
+    if has_dust_row:
+        m = mask if mask is not None else np.ones_like(dust_med, dtype=bool)
+        vmax_av = max(float(np.max(dust_med[m])) if np.any(m) else float(np.max(dust_med)), 0.5)
+        im6 = axes[2, 0].imshow(np.where(m, dust_med, np.nan), origin="lower", extent=ext, cmap="magma", vmin=0.0, vmax=vmax_av)
+        axes[2, 0].set_title("Dust Map Median")
+        plt.colorbar(im6, ax=axes[2, 0], label="mag")
+
+        lo_arr = dust_lo if dust_lo is not None else np.zeros_like(dust_med)
+        hi_arr = dust_hi if dust_hi is not None else np.zeros_like(dust_med)
+        vmax_err = max(
+            float(np.max(lo_arr[m])) if np.any(m) else float(np.max(lo_arr)),
+            float(np.max(hi_arr[m])) if np.any(m) else float(np.max(hi_arr)),
+            0.1,
+        )
+        im7 = axes[2, 1].imshow(np.where(m, lo_arr, np.nan), origin="lower", extent=ext, cmap="viridis", vmin=0.0, vmax=vmax_err)
+        axes[2, 1].set_title("Dust Lower 1σ")
+        plt.colorbar(im7, ax=axes[2, 1], label="mag")
+
+        im8 = axes[2, 2].imshow(np.where(m, hi_arr, np.nan), origin="lower", extent=ext, cmap="viridis", vmin=0.0, vmax=vmax_err)
+        axes[2, 2].set_title("Dust Upper 1σ")
+        plt.colorbar(im8, ax=axes[2, 2], label="mag")
+
+        for ax in axes[2, :]:
+            ax.set_xlim(ext[0], ext[1])
+            ax.set_ylim(ext[2], ext[3])
+
+    for ax in axes.ravel():
+        if ax.axison:
+            ax.set_xlabel("arcsec")
+            ax.set_ylabel("arcsec")
+
+    plt.tight_layout()
+    if save_path is not None:
+        fig.savefig(save_path, dpi=200, bbox_inches="tight", facecolor="white")
+        plt.close(fig)
+    elif not _in_jupyter_notebook():
+        plt.close(fig)
+    return fig, axes

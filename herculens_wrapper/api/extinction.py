@@ -515,6 +515,7 @@ class PixelatedExtinctionMap:
     rho_low: float = 3.0
     rho_high: float = 20.0
     k_zero: float | None = None
+    matern_bbox: tuple[int, int, int, int] | None = None
     # Legacy Cholesky GP parameters
     corr_length: float = 0.40
     corr_length_minor: float | None = None
@@ -583,7 +584,21 @@ class PixelatedExtinctionMap:
             coarse_shape = (cy, cx)
             from ._backend.modeling import PowerSpectrum
             k_grid = np.asarray(PowerSpectrum.K_grid(coarse_shape, scale=1).k, dtype=np.float32)
-            if coarse_shape != (ny, nx):
+            if self.matern_bbox is not None:
+                r0, r1, c0, c1 = (int(v) for v in self.matern_bbox)
+                if not (0 <= r0 < r1 <= ny and 0 <= c0 < c1 <= nx):
+                    raise ValueError(f"matern_bbox {self.matern_bbox} out of bounds for grid_shape {(ny, nx)}.")
+                if (r1 - r0) != (c1 - c0):
+                    raise ValueError(f"matern_bbox {self.matern_bbox} must be square.")
+                box_pix = r1 - r0
+                if box_pix == 1:
+                    rr = np.arange(ny, dtype=np.float32) - float(r0)
+                    cc = np.arange(nx, dtype=np.float32) - float(c0)
+                else:
+                    rr = (np.arange(ny, dtype=np.float32) - float(r0)) * ((cy - 1.0) / float(box_pix - 1))
+                    cc = (np.arange(nx, dtype=np.float32) - float(c0)) * ((cx - 1.0) / float(box_pix - 1))
+                up_r, up_c = np.meshgrid(rr, cc, indexing="ij")
+            elif coarse_shape != (ny, nx):
                 rr = np.linspace(0.0, cy - 1.0, ny, dtype=np.float32)
                 cc = np.linspace(0.0, cx - 1.0, nx, dtype=np.float32)
                 up_r, up_c = np.meshgrid(rr, cc, indexing="ij")
@@ -716,6 +731,8 @@ class PixelatedExtinctionMap:
         sigma_bounds: tuple[float, float] = (1e-3, 3.0),
         zero_anchor_sigma: float | None = 0.01,
         zero_anchor_tau: float = 6.0,
+        crop_to_anchor: bool = False,
+        bbox_pad_arcsec: float = 0.25,
         r_v_prior: tuple[float, float] | None = None,
         ccm89_ab_bandpass: Mapping[str, Sequence[tuple[float, float, float]]] | None = None,
     ) -> "PixelatedExtinctionMap":
@@ -723,16 +740,40 @@ class PixelatedExtinctionMap:
 
         Automatically chooses a square coarse grid (around ``target_coarse_pixel_scale``
         arcsec/pixel when ``coarse_grid_shape`` is omitted) and converts physical
-        ``rho_arcsec_bounds`` into grid-pixel units.
+        ``rho_arcsec_bounds`` into grid-pixel units. When ``crop_to_anchor=True``,
+        the FFT grid is restricted to a square bounding box around ``anchor_mask``
+        padded by ``bbox_pad_arcsec`` on each side (zero outside the box).
         """
         ny, nx = (int(grid_shape[0]), int(grid_shape[1]))
         if ny != nx:
             raise ValueError("matern_fft dust grid requires a square grid_shape.")
+        matern_bbox = None
+        box_pix = ny
+        if crop_to_anchor:
+            if anchor_mask is None:
+                raise ValueError("crop_to_anchor=True requires anchor_mask.")
+            mask = np.asarray(anchor_mask, dtype=bool)
+            if mask.shape != (ny, nx):
+                raise ValueError(f"anchor_mask shape {mask.shape} does not match grid_shape {(ny, nx)}.")
+            rows, cols = np.where(mask)
+            if rows.size == 0:
+                raise ValueError("anchor_mask must contain at least one active pixel.")
+            pad_pix = int(np.ceil(max(float(bbox_pad_arcsec), 0.0) / float(pixel_scale)))
+            span_r = int(rows.max()) - int(rows.min()) + 1 + 2 * pad_pix
+            span_c = int(cols.max()) - int(cols.min()) + 1 + 2 * pad_pix
+            side = min(max(span_r, span_c), ny, nx)
+            if side < ny:
+                r_center = 0.5 * (int(rows.min()) + int(rows.max()) + 1)
+                c_center = 0.5 * (int(cols.min()) + int(cols.max()) + 1)
+                r0 = int(np.clip(round(r_center - 0.5 * side), 0, ny - side))
+                c0 = int(np.clip(round(c_center - 0.5 * side), 0, nx - side))
+                matern_bbox = (r0, r0 + side, c0, c0 + side)
+                box_pix = side
         if coarse_grid_shape is None:
-            fov = ny * float(pixel_scale)
-            n_coarse = int(np.clip(round(fov / float(target_coarse_pixel_scale)), 12, ny))
+            fov = box_pix * float(pixel_scale)
+            n_coarse = int(np.clip(round(fov / float(target_coarse_pixel_scale)), 12, box_pix))
             coarse_grid_shape = (n_coarse, n_coarse)
-        eff_scale = float(pixel_scale) * (ny / float(coarse_grid_shape[0]))
+        eff_scale = float(pixel_scale) * (box_pix / float(coarse_grid_shape[0]))
         rho_low = max(float(rho_arcsec_bounds[0]) / eff_scale, 0.5)
         rho_high = max(float(rho_arcsec_bounds[1]) / eff_scale, rho_low + 0.5)
         return cls(
@@ -746,6 +787,7 @@ class PixelatedExtinctionMap:
             rho_high=rho_high,
             sigma_low=float(sigma_bounds[0]),
             sigma_high=float(sigma_bounds[1]),
+            matern_bbox=matern_bbox,
             signed=False,
             zero_anchor_sigma=zero_anchor_sigma,
             zero_anchor_tau=float(zero_anchor_tau),
@@ -904,17 +946,26 @@ class PixelatedExtinctionMap:
         return int(self._cholesky.shape[0])
 
     def _upsample_if_needed(self, av_coarse):
-        if self._coarse_shape == self.grid_shape:
+        if self.matern_bbox is None and self._coarse_shape == self.grid_shape:
             return av_coarse
         import jax.numpy as jnp
         import jax.scipy.ndimage as jndimage
 
-        return jndimage.map_coordinates(
+        mode = "constant" if self.matern_bbox is not None else "nearest"
+        out = jndimage.map_coordinates(
             av_coarse,
             [jnp.asarray(self._upsample_rows), jnp.asarray(self._upsample_cols)],
             order=1,
-            mode="nearest",
+            mode=mode,
+            cval=0.0,
         )
+        if self.matern_bbox is not None:
+            r0, r1, c0, c1 = self.matern_bbox
+            ny, nx = self.grid_shape
+            in_r = (jnp.arange(ny) >= r0) & (jnp.arange(ny) < r1)
+            in_c = (jnp.arange(nx) >= c0) & (jnp.arange(nx) < c1)
+            out = jnp.where(in_r[:, None] & in_c[None, :], out, 0.0)
+        return out
 
     def sample_av_map(self):
         """Sample the 2D A_V(y, x) map inside a NumPyro model."""
@@ -1135,6 +1186,7 @@ class PixelatedExtinctionMap:
             "softplus_beta": float(self.softplus_beta),
             "jitter": float(self.jitter),
             "k_zero": self.k_zero,
+            "matern_bbox": None if self.matern_bbox is None else list(self.matern_bbox),
             "zero_anchor_sigma": self.zero_anchor_sigma,
             "zero_anchor_tau": float(self.zero_anchor_tau),
             "ring_mask": None if self.ring_mask is None else np.asarray(self.ring_mask, dtype=bool).tolist(),

@@ -378,9 +378,18 @@ def evaluate_mcmc_component_medians(
         }
         if source_planes_list:
             per_draw['source_plane'] = np.concatenate(source_planes_list, axis=0)
-        result = per_draw if return_samples else {
-            name: np.median(values, axis=0) for name, values in per_draw.items()
-        }
+        if return_samples:
+            result = per_draw
+        else:
+            result = {}
+            for name, values in per_draw.items():
+                med = np.median(values, axis=0)
+                result[name] = med
+                if name in ('total', 'source', 'lens_light', 'source_plane'):
+                    p16 = np.percentile(values, 15.865525, axis=0)
+                    p84 = np.percentile(values, 84.134475, axis=0)
+                    result[f'{name}_lower'] = np.maximum(med - p16, 0.0)
+                    result[f'{name}_upper'] = np.maximum(p84 - med, 0.0)
     if valid is not None:
         result['_sample_likelihood_summary'] = {
             'max_log_likelihood': float(max_log_likelihood),

@@ -344,12 +344,216 @@ class MultiBandFitResult:
         ]
         return Path(plot_multiband_mass_light_overlay(rows, str(root)))
 
+    def _band_extinction_draws(self, screen: Any, av_draws: np.ndarray,
+                               ext_posterior: Mapping[str, Any] | None, band_name: str) -> np.ndarray:
+        """Convert rest-frame A_V draws (N, ny, nx) to effective band extinction A_lambda (mag)."""
+        if band_name not in getattr(screen, "bandpass", {}):
+            return av_draws
+        cw = np.asarray(screen.bandpass[band_name], dtype=np.float64)
+        coeffs_default = cw[:, 0]
+        weights = cw[:, 1]
+        if (
+            ext_posterior is not None
+            and "extinction_r_v" in ext_posterior
+            and getattr(screen, "ccm89_ab_bandpass", None) is not None
+            and band_name in screen.ccm89_ab_bandpass
+        ):
+            r_v_vals = np.asarray(ext_posterior["extinction_r_v"], dtype=np.float64).reshape(-1)
+            abw = np.asarray(screen.ccm89_ab_bandpass[band_name], dtype=np.float64)
+            a_arr, b_arr, w_arr = abw[:, 0], abw[:, 1], abw[:, 2]
+            coeffs = np.maximum(a_arr[None, :] + b_arr[None, :] / r_v_vals[:, None], 0.0)
+            trans = np.sum(
+                w_arr[None, None, None, :] * np.power(10.0, -0.4 * av_draws[..., None] * coeffs[:, None, None, :]),
+                axis=-1,
+            )
+        else:
+            trans = np.sum(
+                weights[None, None, None, :] * np.power(10.0, -0.4 * av_draws[..., None] * coeffs_default[None, None, None, :]),
+                axis=-1,
+            )
+        return -2.5 * np.log10(np.clip(trans, 1e-30, 1.0))
+
+    def _svi_band_component_summaries(
+        self, posterior: Mapping[str, Any], max_draws: int = 128,
+    ) -> dict[str, dict[str, np.ndarray]]:
+        """Evaluate per-band total, lens_light, source (ring), and source_plane median & std for SVI."""
+        n_total = next(iter(posterior.values())).shape[0]
+        step = max(1, n_total // max_draws)
+        sub_post = {k: np.asarray(v)[::step][:max_draws] for k, v in posterior.items()}
+        n_draws = next(iter(sub_post.values())).shape[0]
+        per_band_lists: dict[str, dict[str, list[np.ndarray]]] = {
+            b["name"]: {"total": [], "lens_light": [], "source": [], "source_plane": []}
+            for b in self._model.bands
+        }
+        for i in range(n_draws):
+            draw_i = {k: v[i] for k, v in sub_post.items()}
+            kw_by_band = self._model.prob_model.params2kwargs_by_band(draw_i)
+            for band in self._model.bands:
+                name = band["name"]
+                kw = kw_by_band[name]
+                li = band["lens_image"]
+                src_img = np.asarray(li.model(**kw, source_add=True, lens_light_add=False, point_source_add=False))
+                if kw.get("kwargs_lens_light"):
+                    ll_img = np.asarray(li.model(**kw, source_add=False, lens_light_add=True, point_source_add=False))
+                else:
+                    ll_img = np.zeros_like(src_img)
+                per_band_lists[name]["source"].append(src_img)
+                per_band_lists[name]["lens_light"].append(ll_img)
+                per_band_lists[name]["total"].append(src_img + ll_img)
+                pix_idx = _pixelated_source_kwargs_index(kw.get("kwargs_source"))
+                if pix_idx is not None and kw["kwargs_source"][pix_idx].get("pixels") is not None:
+                    per_band_lists[name]["source_plane"].append(np.asarray(kw["kwargs_source"][pix_idx]["pixels"]))
+        out: dict[str, dict[str, np.ndarray]] = {}
+        for name, d in per_band_lists.items():
+            summary: dict[str, np.ndarray] = {}
+            for key, arr_list in d.items():
+                if not arr_list:
+                    continue
+                stacked = np.stack(arr_list, axis=0)
+                summary[key] = np.median(stacked, axis=0)
+                std = np.std(stacked, axis=0)
+                summary[f"{key}_lower"] = std
+                summary[f"{key}_upper"] = std
+            out[name] = summary
+        return out
+
+    def _plot_multiband_dust_maps(
+        self,
+        root: Path,
+        rest_med: np.ndarray,
+        rest_err: np.ndarray,
+        band_dust_maps: dict[str, tuple[np.ndarray, np.ndarray]],
+        pixel_scale: float,
+        ring_mask: np.ndarray | None,
+    ) -> Path:
+        """Save rest-frame A_V + per-band effective A_lambda dust maps (median + 1-sigma)."""
+        import matplotlib.pyplot as plt
+
+        panels = [("Rest-frame A_V", rest_med, rest_err)] + [
+            (f"{b} A_λ", med, err) for b, (med, err) in band_dust_maps.items()
+        ]
+        n_cols = len(panels)
+        mask_bool = np.asarray(ring_mask, dtype=bool) if ring_mask is not None else np.ones_like(rest_med, dtype=bool)
+        edge = rest_med.shape[0] * pixel_scale / 2.0
+        extent = (-edge, edge, -edge, edge)
+
+        vmax_med = max(
+            max(float(np.max(m[mask_bool])) if np.any(mask_bool) else float(np.max(m)) for _, m, _ in panels),
+            0.5,
+        )
+        vmax_err = max(
+            max(float(np.max(e[mask_bool])) if np.any(mask_bool) else float(np.max(e)) for _, _, e in panels),
+            0.1,
+        )
+        fig, axes = plt.subplots(2, n_cols, figsize=(3.5 * n_cols, 6.8), layout="constrained")
+        if n_cols == 1:
+            axes = axes[:, None]
+        for col, (title, med, err) in enumerate(panels):
+            im0 = axes[0, col].imshow(
+                np.where(mask_bool, med, np.nan), origin="lower", extent=extent,
+                cmap="magma", vmin=0.0, vmax=vmax_med,
+            )
+            axes[0, col].set_title(f"{title} (Median)")
+            fig.colorbar(im0, ax=axes[0, col], shrink=0.82, label="mag")
+
+            im1 = axes[1, col].imshow(
+                np.where(mask_bool, err, np.nan), origin="lower", extent=extent,
+                cmap="viridis", vmin=0.0, vmax=vmax_err,
+            )
+            axes[1, col].set_title(f"{title} (1σ)")
+            fig.colorbar(im1, ax=axes[1, col], shrink=0.82, label="mag")
+            for row in (0, 1):
+                axes[row, col].set(xlabel="x (arcsec)", ylabel="y (arcsec)")
+        out_path = root / "dust_maps_multiband.png"
+        fig.savefig(out_path, dpi=160, facecolor="white")
+        plt.close(fig)
+        return out_path
+
+    def _plot_dust_recovery(
+        self,
+        root: Path,
+        true_av: np.ndarray,
+        rest_q16: np.ndarray,
+        rest_q50: np.ndarray,
+        rest_q84: np.ndarray,
+        rest_half68: np.ndarray,
+        resids_by_band: Mapping[str, np.ndarray],
+        pixel_scale: float,
+        ring_mask: np.ndarray | None,
+    ) -> Path:
+        """Save rest-frame A_V recovery plot when ground-truth true_av is provided."""
+        import matplotlib.pyplot as plt
+
+        true_av = np.asarray(true_av, dtype=np.float64)
+        mask_bool = np.asarray(ring_mask, dtype=bool) if ring_mask is not None else np.ones_like(rest_q50, dtype=bool)
+        err_ring = rest_q50[mask_bool] - true_av[mask_bool]
+        rmse = float(np.sqrt(np.mean(err_ring ** 2)))
+        std_t = float(np.std(true_av[mask_bool]))
+        std_p = float(np.std(rest_q50[mask_bool]))
+        corr_r = float(np.corrcoef(rest_q50[mask_bool], true_av[mask_bool])[0, 1]) if (std_t > 1e-6 and std_p > 1e-6) else 0.0
+        cov68 = float(np.mean((rest_q16[mask_bool] <= true_av[mask_bool]) & (true_av[mask_bool] <= rest_q84[mask_bool])))
+
+        edge = rest_q50.shape[0] * pixel_scale / 2.0
+        extent = (-edge, edge, -edge, edge)
+        vmax = max(
+            float(np.max(true_av[mask_bool])) if np.any(mask_bool) else float(np.max(true_av)),
+            float(np.max(rest_q50[mask_bool])) if np.any(mask_bool) else float(np.max(rest_q50)),
+            0.5,
+        )
+        n_cols = max(4, len(resids_by_band))
+        fig, axes = plt.subplots(2, n_cols, figsize=(3.6 * n_cols, 7.2), layout="constrained")
+
+        im0 = axes[0, 0].imshow(np.where(mask_bool, true_av, np.nan), origin="lower", extent=extent, cmap="magma", vmin=0.0, vmax=vmax)
+        axes[0, 0].set_title("True Rest-frame A_V")
+        fig.colorbar(im0, ax=axes[0, 0], shrink=0.82, label="A_V (mag)")
+
+        im1 = axes[0, 1].imshow(np.where(mask_bool, rest_q50, np.nan), origin="lower", extent=extent, cmap="magma", vmin=0.0, vmax=vmax)
+        axes[0, 1].set_title("Recovered Rest-frame A_V")
+        fig.colorbar(im1, ax=axes[0, 1], shrink=0.82, label="A_V (mag)")
+
+        im2 = axes[0, 2].imshow(np.where(mask_bool, rest_q50 - true_av, np.nan), origin="lower", extent=extent, cmap="RdBu_r", vmin=-0.6, vmax=0.6)
+        axes[0, 2].set_title(f"Diff (RMSE={rmse:.3f}, r={corr_r:.3f})")
+        fig.colorbar(im2, ax=axes[0, 2], shrink=0.82, label="pred - true (mag)")
+
+        im3 = axes[0, 3].imshow(np.where(mask_bool, rest_half68, np.nan), origin="lower", extent=extent, cmap="viridis", vmin=0.0)
+        axes[0, 3].set_title(f"68% Half-width (cov68={cov68*100:.0f}%)")
+        fig.colorbar(im3, ax=axes[0, 3], shrink=0.82, label="mag")
+
+        for col in range(4, n_cols):
+            axes[0, col].axis("off")
+        for col in range(4):
+            axes[0, col].set(xlabel="x (arcsec)", ylabel="y (arcsec)")
+
+        resid_items = list(resids_by_band.items())
+        for col in range(n_cols):
+            if col >= len(resid_items):
+                axes[1, col].axis("off")
+                continue
+            b, r = resid_items[col]
+            imr = axes[1, col].imshow(r, origin="lower", extent=extent, cmap="RdBu_r", vmin=-4.0, vmax=4.0)
+            chi2_all = float(np.mean(r ** 2))
+            chi2_ring = float(np.mean(r[mask_bool] ** 2)) if r.shape == mask_bool.shape and np.any(mask_bool) else chi2_all
+            axes[1, col].set_title(f"{b} Resid (χ²={chi2_all:.2f}, ring={chi2_ring:.2f})", fontsize=9.5)
+            axes[1, col].set(xlabel="x (arcsec)", ylabel="y (arcsec)")
+            fig.colorbar(imr, ax=axes[1, col], shrink=0.82, label="σ")
+
+        out_path = root / "dust_recovery.png"
+        fig.savefig(out_path, dpi=160, facecolor="white")
+        plt.close(fig)
+        return out_path
+
     @logged_result_output
     def output(self, save_path: str | Path | None = None, *, residual_vis_max: float = 0.0,
-               include_corner: bool = True) -> dict[str, Any]:
-        """Write wrapper-style per-band diagnostics and joint SVI products."""
-        from ._backend.storage import json_serializer, kwargs_best_to_json_pixelated_npy, save_rtu_source_fits
-        from ._backend.plotting import generate_run_plots, plot_corner_traced_params, plot_loss_curve, plot_multiband_composite
+               include_corner: bool = True, true_av: np.ndarray | None = None) -> dict[str, Any]:
+        """Write compact per-band diagnostics (4 files/band) and joint multi-band products."""
+        from ._backend.storage import json_serializer, kwargs_best_to_json_pixelated_npy, save_named_arrays_fits
+        from ._backend.plotting import (
+            plot_composite_2x3_panel,
+            plot_corner_traced_params,
+            plot_loss_curve,
+            plot_mass_light_overlay,
+            plot_multiband_composite,
+        )
         target_path = self.run_directory if save_path is None else save_path
         if target_path is None:
             raise ValueError("save_path is required before this result has a run directory.")
@@ -357,11 +561,88 @@ class MultiBandFitResult:
         kwargs_by_band, metrics, files, skipped = self.kwargs_by_band(), self.metrics(), {}, {}
         shared_lens = self._shared_lens_kwargs(kwargs_by_band)
         hmc_components = self.details.get("component_medians_by_band", {})
-        band_results, arrays, kwargs_json_by_band = [], {}, {}
+
+        # Draw SVI posterior once (reused for component errors, dust maps, and corner)
+        svi_posterior = None
+        svi_components_by_band: dict[str, dict[str, np.ndarray]] = {}
+        if self.samples is None and self.details.get("guide") is not None and self.details.get("result") is not None:
+            try:
+                import jax
+                cpu = jax.devices("cpu")[0]
+                svi_posterior = self.details["guide"].sample_posterior(
+                    jax.random.PRNGKey(42),
+                    jax.tree_util.tree_map(lambda v: jax.device_put(v, cpu), self.details["result"].params),
+                    sample_shape=(1_000,),
+                )
+                svi_components_by_band = self._svi_band_component_summaries(svi_posterior, max_draws=128)
+            except Exception as error:
+                skipped["svi_posterior_components"] = str(error)
+
+        # Compute rest-frame & per-band extinction posteriors when extinction is active
+        ext_screen = getattr(self._model, "extinction", None)
+        ext_posterior = self.samples if self.samples is not None else svi_posterior
+        rest_av_q16 = rest_av_q50 = rest_av_q84 = rest_av_half68 = rest_av_err = None
+        band_dust_hdus: dict[str, tuple[dict[str, np.ndarray], dict[str, dict[str, Any]]]] = {}
+        band_dust_for_plot: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        summary_tag = (
+            "PIXMED" if self.samples is not None
+            else "GUIDEMED" if self.details.get("guide") is not None
+            else "PARAMSET"
+        )
+        if ext_screen is not None:
+            from .extinction import PixelatedExtinctionMap
+
+            if isinstance(ext_screen, PixelatedExtinctionMap) and ext_posterior is not None:
+                av_post = ext_screen.posterior_av_maps(ext_posterior)
+                self.details["_extinction_posterior"] = av_post
+                rest_av_q16, rest_av_q50, rest_av_q84 = av_post["quantiles"]
+                rest_av_half68 = av_post["half68"]
+                rest_av_err = (
+                    rest_av_half68 if self.samples is not None
+                    else np.std(av_post["draws"], axis=0)
+                )
+                dust_wn = (
+                    np.asarray(self.parameters["pixels_wn_dust_grid"])
+                    if "pixels_wn_dust_grid" in self.parameters else None
+                )
+                for band in self._model.bands:
+                    bname = band["name"]
+                    b_draws = self._band_extinction_draws(ext_screen, av_post["draws"], ext_posterior, bname)
+                    bq16, bq50, bq84 = np.quantile(b_draws, (0.16, 0.50, 0.84), axis=0)
+                    if self.samples is not None:
+                        b_lo = np.maximum(bq50 - bq16, 0.0)
+                        b_hi = np.maximum(bq84 - bq50, 0.0)
+                        b_err = 0.5 * (bq84 - bq16)
+                    else:
+                        b_std = np.std(b_draws, axis=0)
+                        b_lo = b_hi = b_err = b_std
+                    b_arrs = {
+                        "dust_map_median": bq50,
+                        "dust_map_lower": b_lo,
+                        "dust_map_upper": b_hi,
+                    }
+                    if dust_wn is not None:
+                        b_arrs["dust_pixels_wn"] = dust_wn
+                    b_hdrs = {
+                        "dust_map_median": {
+                            "SUMMARY": summary_tag, "BUNIT": "mag", "BAND": bname,
+                            "PIXSCALE": self._model.observations[bname].pixel_scale,
+                        },
+                        "dust_map_lower": {"SUMMARY": summary_tag, "BUNIT": "mag", "BAND": bname},
+                        "dust_map_upper": {"SUMMARY": summary_tag, "BUNIT": "mag", "BAND": bname},
+                    }
+                    band_dust_hdus[bname] = (b_arrs, b_hdrs)
+                    band_dust_for_plot[bname] = (bq50, b_err)
+
+        band_results, arrays, kwargs_json_by_band, resids_by_band = [], {}, {}, {}
         for band in self._model.bands:
             name, directory, kwargs = band["name"], root / band["name"], kwargs_by_band[band["name"]]
             directory.mkdir(parents=True, exist_ok=True)
+            obs_b = self._model.observations[name]
             components = hmc_components.get(name)
+            svi_comp = svi_components_by_band.get(name)
+            comp_src = components if components is not None else svi_comp
+
             kwargs_for_plots = deepcopy(kwargs)
             pixelated_index = _pixelated_source_kwargs_index(kwargs_for_plots.get("kwargs_source"))
             if components is not None and pixelated_index is not None:
@@ -369,55 +650,161 @@ class MultiBandFitResult:
             best = np.asarray(components["total"]) if components is not None else np.asarray(band["lens_image"].model(**kwargs))
             output_noise = self._noise_for_band(band, best)
             residual = (best - band["image_data"]) / output_noise
+            resids_by_band[name] = residual
             valid = np.isfinite(residual)
             if band["fit_mask_bool"] is not None: valid &= np.asarray(band["fit_mask_bool"], bool)
             chi2 = float(np.sum(residual[valid] ** 2))
+
+            # 1. Per-band kwargs_result.json (references modeling_result.fits, no extra .fits files)
             kwargs_json = kwargs_best_to_json_pixelated_npy(
                 kwargs_for_plots, str(directory), band["type_list"],
+                pixels_filename="modeling_result.fits",
+                pixels_wn_filename="modeling_result.fits",
+                save_pixel_arrays=False,
+                references_already_saved=True,
+                pixels_hdu="SOURCE_PLANE_MEDIAN",
+                pixels_wn_hdu="SOURCE_PIXELS_WN",
+                extinction_filename="modeling_result.fits",
+                extinction_av_hdu="DUST_MAP_MEDIAN",
+                extinction_wn_hdu="DUST_PIXELS_WN",
             )
             kwargs_json_by_band[name] = kwargs_json
             with (directory / "kwargs_result.json").open("w") as stream:
                 json.dump(kwargs_json, stream, indent=2, default=json_serializer)
-            if getattr(band["lens_image"], "_rtu_grid_source", False) and pixelated_index is not None:
-                try:
-                    x_corners, y_corners = band["lens_image"].get_rtu_source_plane_grid(
-                        kwargs_for_plots.get("kwargs_lens"),
-                    )
-                    save_rtu_source_fits(
-                        directory / "kwargs_source_pixels.fits",
-                        kwargs_for_plots["kwargs_source"][pixelated_index]["pixels"], x_corners, y_corners,
-                        polynomial_order=getattr(band["lens_image"], "_rtu_polynomial_order", None),
-                    )
-                except Exception as error:
-                    skipped[f"{name}_rtu_source_fits"] = str(error)
-            with (directory / "kwargs_lens_shared.json").open("w") as stream:
-                json.dump({"kwargs_lens": shared_lens}, stream, indent=2, default=json_serializer)
+
             band_pixels = metrics.get("bands", {}).get(name, {}).get("n_data_pixels", int(np.sum(valid)))
             n_physical = self._model._count_band_physical_parameters(band["site_prefix"], self.parameters)
             band_dof = max(band_pixels - n_physical, 1)
             band_reduced_chi2 = float(chi2 / band_dof)
+
+            # 2. Per-band composite.png
             try:
-                generate_run_plots(
-                    lens_image=band["lens_image"], kwargs_best=kwargs_for_plots, image_data=band["image_data"],
-                    noise_map=output_noise, psf_data=self._model.observations[name].psf,
-                    pixel_scale=self._model.observations[name].pixel_scale, save_path=str(directory),
-                    sampler="hmc" if self.samples is not None else "svi",
-                    best_fit_model=best, chi2=chi2, reduced_chi2=band_reduced_chi2,
-                    extra={"hmc_batch_size": self.details.get("hmc_batch_size", 32)},
-                    param_list=band["param_list"], residual_vis_max=residual_vis_max,
-                    mcmc_samples=self.samples,
-                    mcmc_component_medians=components,
+                plot_composite_2x3_panel(
+                    band["lens_image"], kwargs_for_plots, obs_b.pixel_scale,
+                    band["image_data"], output_noise, str(directory),
+                    residual_vis_max=residual_vis_max,
+                    output_filename="composite.png",
+                    model_extended_override=components["source"] if components is not None else None,
+                    model_lens_light_override=components["lens_light"] if components is not None else None,
+                    model_composite_override=components["total"] if components is not None else None,
+                    model_no_lens_light_override=components["no_lens_light"] if components is not None else None,
                     fit_mask_bool=valid,
-                    num_chains_hmc=int(self.details.get("num_chains_hmc_numpyro", 1)),
-                    mass_kwargs_from_params=lambda draw, name=name: (
-                        self._model.prob_model.params2kwargs_by_band(draw)[name]["kwargs_lens"]
-                    ),
+                    reduced_chi2=band_reduced_chi2,
                 )
-            except Exception as error: skipped[f"{name}_plots"] = str(error)
+            except Exception as error:
+                skipped[f"{name}_composite"] = str(error)
+
+            # 3. Per-band mass_light_overlay.png
+            try:
+                plot_mass_light_overlay(
+                    band["lens_image"], kwargs_for_plots, band["image_data"], str(directory),
+                )
+            except Exception as error:
+                skipped[f"{name}_mass_light_overlay"] = str(error)
+
+            # 4. Per-band modeling_result.fits (same full HDU layout as single-band)
+            if comp_src is not None:
+                model_median = np.asarray(comp_src["total"])
+                model_lower = np.asarray(comp_src.get("total_lower", np.zeros_like(model_median)))
+                model_upper = np.asarray(comp_src.get("total_upper", np.zeros_like(model_median)))
+                lens_light_median = np.asarray(comp_src["lens_light"])
+                lens_light_lower = np.asarray(comp_src.get("lens_light_lower", np.zeros_like(lens_light_median)))
+                lens_light_upper = np.asarray(comp_src.get("lens_light_upper", np.zeros_like(lens_light_median)))
+                ring_median = np.asarray(comp_src["source"])
+                ring_lower = np.asarray(comp_src.get("source_lower", np.zeros_like(ring_median)))
+                ring_upper = np.asarray(comp_src.get("source_upper", np.zeros_like(ring_median)))
+            else:
+                model_median = np.asarray(best)
+                model_lower = np.zeros_like(model_median)
+                model_upper = np.zeros_like(model_median)
+                if kwargs_for_plots.get("kwargs_lens_light"):
+                    lens_light_median = np.asarray(band["lens_image"].model(
+                        **kwargs_for_plots, source_add=False, lens_light_add=True, point_source_add=False,
+                    ))
+                else:
+                    lens_light_median = np.zeros_like(model_median)
+                lens_light_lower = np.zeros_like(lens_light_median)
+                lens_light_upper = np.zeros_like(lens_light_median)
+                ring_median = np.asarray(band["lens_image"].model(
+                    **kwargs_for_plots, source_add=True, lens_light_add=False, point_source_add=False,
+                ))
+                ring_lower = np.zeros_like(ring_median)
+                ring_upper = np.zeros_like(ring_median)
+
+            source_plane_median = source_plane_lower = source_plane_upper = None
+            source_x = source_y = source_pixels_wn = None
+            if pixelated_index is not None:
+                ks_src = kwargs_for_plots["kwargs_source"][pixelated_index]
+                source_plane_median = (
+                    np.asarray(comp_src["source_plane"])
+                    if (comp_src is not None and "source_plane" in comp_src)
+                    else np.asarray(ks_src["pixels"])
+                )
+                if comp_src is not None and "source_plane_lower" in comp_src:
+                    source_plane_lower = np.asarray(comp_src["source_plane_lower"])
+                    source_plane_upper = np.asarray(comp_src["source_plane_upper"])
+                if ks_src.get("pixels_wn") is not None:
+                    source_pixels_wn = np.asarray(ks_src["pixels_wn"])
+                try:
+                    sx, sy, _ = band["lens_image"].get_source_coordinates(
+                        kwargs_for_plots.get("kwargs_lens"),
+                        npix_src=source_plane_median.shape[0],
+                        source_grid_scale=self._model.source_grid_scale,
+                    )
+                    sx, sy = np.asarray(sx), np.asarray(sy)
+                    if sx.ndim == sy.ndim == 1:
+                        sx, sy = np.meshgrid(sx, sy)
+                    source_x, source_y = sx, sy
+                except Exception as error:
+                    skipped[f"{name}_source_coords"] = str(error)
+
+            ext_arrs, ext_hdrs = band_dust_hdus.get(name, ({}, {}))
+            save_named_arrays_fits(directory / "modeling_result.fits", {
+                "model_median": model_median,
+                "model_lower": model_lower,
+                "model_upper": model_upper,
+                "lens_light_median": lens_light_median,
+                "lens_light_lower": lens_light_lower,
+                "lens_light_upper": lens_light_upper,
+                "ring_median": ring_median,
+                "ring_lower": ring_lower,
+                "ring_upper": ring_upper,
+                "source_plane_median": source_plane_median,
+                "source_plane_lower": source_plane_lower,
+                "source_plane_upper": source_plane_upper,
+                **ext_arrs,
+                "image_data": band["image_data"],
+                "noise_map": output_noise,
+                "psf": obs_b.psf,
+                "source_x": source_x,
+                "source_y": source_y,
+                "source_pixels_wn": source_pixels_wn,
+                "source_arc_mask": obs_b.source_arc_mask,
+                "contaminate_mask": obs_b.contaminate_mask,
+                "fit_mask_bool": valid,
+            }, extension_headers={
+                "model_median": {"SUMMARY": summary_tag},
+                "model_lower": {"SUMMARY": summary_tag},
+                "model_upper": {"SUMMARY": summary_tag},
+                "lens_light_median": {"SUMMARY": summary_tag},
+                "lens_light_lower": {"SUMMARY": summary_tag},
+                "lens_light_upper": {"SUMMARY": summary_tag},
+                "ring_median": {"SUMMARY": summary_tag},
+                "ring_lower": {"SUMMARY": summary_tag},
+                "ring_upper": {"SUMMARY": summary_tag},
+                "source_plane_median": {"SUMMARY": summary_tag, "BUNIT": "pixel_flux"},
+                "source_plane_lower": {"BUNIT": "pixel_flux"},
+                "source_plane_upper": {"BUNIT": "pixel_flux"},
+                "psf": {"PSFSSAMP": obs_b.psf_supersampling_factor},
+                "source_x": {"BUNIT": "arcsec"},
+                "source_y": {"BUNIT": "arcsec"},
+                **ext_hdrs,
+            })
+
             band_results.append({"name": name, "lens_image": band["lens_image"], "kwargs_result": kwargs_for_plots,
                                  "image_data": band["image_data"], "noise_map": output_noise,
                                  "fit_mask_bool": valid,
-                                 "pixel_scale": self._model.observations[name].pixel_scale,
+                                 "pixel_scale": obs_b.pixel_scale,
                                  "reduced_chi2": band_reduced_chi2,
                                  "dof": band_dof,
                                  "chi2": chi2,
@@ -427,6 +814,11 @@ class MultiBandFitResult:
             arrays.update({f"{name}_median_model": best, f"{name}_image_data": band["image_data"],
                            f"{name}_noise_map": output_noise, f"{name}_fit_mask_bool": valid})
             files[f"{name}_kwargs"] = directory / "kwargs_result.json"
+            files[f"{name}_composite"] = directory / "composite.png"
+            files[f"{name}_mass_light_overlay"] = directory / "mass_light_overlay.png"
+            files[f"{name}_modeling_result"] = directory / "modeling_result.fits"
+
+        # Main run_i directory products
         with (root / "kwargs_result.json").open("w") as stream:
             likelihood_parameters_by_band = {
                 band["name"]: {
@@ -440,20 +832,99 @@ class MultiBandFitResult:
                 for band in self._model.bands
                 if self._model.observations[band["name"]].uses_poisson_noise
             }
+            joint_scalars, joint_arrays = self._model._split_joint_parameters(
+                self._model._joint_photometry_parameters(self.parameters)
+            )
             json.dump(
                 {
                     "kwargs_by_band": kwargs_json_by_band,
                     "kwargs_lens": shared_lens,
                     "likelihood_parameters_by_band": likelihood_parameters_by_band,
-                    "joint_parameters": self._model._joint_photometry_parameters(self.parameters),
+                    "joint_parameters": joint_scalars,
                 },
                 stream, indent=2, default=json_serializer,
             )
         with (root / "kwargs_lens_shared.json").open("w") as stream:
             json.dump({"kwargs_lens": shared_lens}, stream, indent=2, default=json_serializer)
         with (root / "metrics.json").open("w") as stream: json.dump(metrics, stream, indent=2, default=json_serializer)
-        from ._backend.storage import save_named_arrays_fits
-        save_named_arrays_fits(root / "modeling_result.fits", arrays)
+        # Include rest-frame A_V dust map (and ring_mask / true_av) in root modeling_result.fits
+        root_headers: dict[str, dict[str, Any]] = {}
+        if rest_av_q50 is not None:
+            ref_obs = self._model.observations[self._model.bands[0]["name"]]
+            ring_mask_root = getattr(ext_screen, "anchor_mask", None)
+            if ring_mask_root is None:
+                ring_mask_root = getattr(ext_screen, "ring_mask", None)
+            if ring_mask_root is None:
+                ring_mask_root = ref_obs.source_arc_mask
+            if self.samples is not None:
+                rest_lo = np.maximum(rest_av_q50 - rest_av_q16, 0.0)
+                rest_hi = np.maximum(rest_av_q84 - rest_av_q50, 0.0)
+            else:
+                rest_lo = rest_av_err
+                rest_hi = rest_av_err
+            arrays.update({
+                "rest_dust_map_median": rest_av_q50,
+                "rest_dust_map_lower": rest_lo,
+                "rest_dust_map_upper": rest_hi,
+            })
+            root_headers.update({
+                "rest_dust_map_median": {"SUMMARY": summary_tag, "BUNIT": "mag", "PIXSCALE": ref_obs.pixel_scale},
+                "rest_dust_map_lower": {"SUMMARY": summary_tag, "BUNIT": "mag"},
+                "rest_dust_map_upper": {"SUMMARY": summary_tag, "BUNIT": "mag"},
+            })
+            if ring_mask_root is not None:
+                arrays["ring_mask"] = np.asarray(ring_mask_root, dtype=bool)
+            if true_av is not None:
+                arrays["true_av"] = np.asarray(true_av, dtype=np.float64)
+                root_headers["true_av"] = {"BUNIT": "mag"}
+        for arr_key, arr_val in joint_arrays.items():
+            arrays[arr_key] = arr_val
+
+        save_named_arrays_fits(root / "modeling_result.fits", arrays, extension_headers=root_headers)
+
+        # Save root-level kwargs_sigma.json (shared mass, joint params, and per-band 1-sigma)
+        sigma_source_post = self.samples if self.samples is not None else svi_posterior
+        if sigma_source_post is not None:
+            try:
+                sigma_params = {
+                    k: np.std(np.asarray(v), axis=0)
+                    for k, v in sigma_source_post.items()
+                }
+                sigma_by_band_raw = self._model.prob_model.params2kwargs_by_band(sigma_params)
+                shared_lens_sigma = self._shared_lens_kwargs(sigma_by_band_raw)
+                sigma_by_band_json = {}
+                for band in self._model.bands:
+                    bname = band["name"]
+                    sigma_by_band_json[bname] = kwargs_best_to_json_pixelated_npy(
+                        sigma_by_band_raw[bname], str(root / bname), band["type_list"],
+                        pixels_filename="modeling_result.fits",
+                        pixels_wn_filename="modeling_result.fits",
+                        save_pixel_arrays=False,
+                        references_already_saved=True,
+                        pixels_hdu="SOURCE_PLANE_LOWER",
+                        pixels_wn_hdu="SOURCE_PIXELS_WN",
+                        extinction_filename="modeling_result.fits",
+                        extinction_av_hdu="DUST_MAP_LOWER",
+                        extinction_wn_hdu="DUST_PIXELS_WN",
+                    )
+                joint_sigma = self._model._joint_photometry_parameters(sigma_params)
+                joint_sigma_clean = {
+                    k: float(np.asarray(v).reshape(-1)[0])
+                    for k, v in joint_sigma.items()
+                    if np.asarray(v).size == 1
+                }
+                with (root / "kwargs_sigma.json").open("w") as stream:
+                    json.dump(
+                        {
+                            "kwargs_lens": shared_lens_sigma,
+                            "joint_parameters": joint_sigma_clean,
+                            "kwargs_by_band": sigma_by_band_json,
+                        },
+                        stream, indent=2, default=json_serializer,
+                    )
+                files["kwargs_sigma"] = root / "kwargs_sigma.json"
+            except Exception as error:
+                skipped["kwargs_sigma"] = str(error)
         if self.loss_history is not None:
             with (root / "svi_loss_history.json").open("w") as stream: json.dump({"loss_history": self.loss_history.tolist()}, stream)
             try: plot_loss_curve(self.loss_history, str(root))
@@ -466,82 +937,43 @@ class MultiBandFitResult:
             files["mass_light_overlay_multiband"] = self.plot_mass_light_overlay(save_path=root)
         except Exception as error:
             skipped["mass_light_overlay_multiband"] = str(error)
-        if self.details.get("guide") is not None and self.details.get("result") is not None:
+
+        # Multi-band + rest-frame dust map plot (and dust recovery plot when true_av is provided)
+        if rest_av_q50 is not None and band_dust_for_plot:
+            ref_obs = self._model.observations[self._model.bands[0]["name"]]
+            ring_mask = getattr(ext_screen, "anchor_mask", None)
+            if ring_mask is None:
+                ring_mask = getattr(ext_screen, "ring_mask", None)
+            if ring_mask is None:
+                ring_mask = ref_obs.source_arc_mask
             try:
-                import jax
-                samples = self.details["guide"].sample_posterior(
-                    jax.random.PRNGKey(42), self.details["result"].params,
-                    sample_shape=(2_000,),
+                files["dust_maps_multiband"] = self._plot_multiband_dust_maps(
+                    root, rest_av_q50, rest_av_err, band_dust_for_plot, ref_obs.pixel_scale, ring_mask,
                 )
-                sigma_parameters = jax.tree_util.tree_map(
-                    lambda value: np.asarray(value).std(axis=0), samples,
-                )
-                sigma_by_band = self._model.prob_model.params2kwargs_by_band(sigma_parameters)
-                for band in self._model.bands:
-                    name, directory = band["name"], root / band["name"]
-                    sigma_json = kwargs_best_to_json_pixelated_npy(
-                        sigma_by_band[name], str(directory), band["type_list"],
-                        pixels_filename="kwargs_source_pixels_sigma.fits",
-                        pixels_wn_filename="kwargs_source_pixels_wn_sigma.fits",
-                        lens_light_pixels_prefix="kwargs_lens_light_pixels_sigma",
+            except Exception as error:
+                skipped["dust_maps_multiband"] = str(error)
+            if true_av is not None:
+                try:
+                    files["dust_recovery"] = self._plot_dust_recovery(
+                        root, true_av, rest_av_q16, rest_av_q50, rest_av_q84, rest_av_half68,
+                        resids_by_band, ref_obs.pixel_scale, ring_mask,
                     )
-                    with (directory / "kwargs_sigma.json").open("w") as stream:
-                        json.dump(sigma_json, stream, indent=2, default=json_serializer)
-                    if include_corner:
-                        prefix = f"{band['site_prefix']}/"
-                        band_samples = {
-                            key[len(prefix):] if key.startswith(prefix) else key: value
-                            for key, value in samples.items()
-                            if "/" not in key or key.startswith(prefix)
-                        }
-                        plot_corner_traced_params(
-                            band_samples, str(directory), filename="corner_svi.png",
-                            param_list=band["param_list"],
-                        )
-                if include_corner:
+                except Exception as error:
+                    skipped["dust_recovery"] = str(error)
+
+        if include_corner:
+            corner_samples = (
+                {key: np.asarray(value) for key, value in self.samples.items()}
+                if self.samples is not None else svi_posterior
+            )
+            if corner_samples is not None:
+                try:
                     plot_corner_traced_params(
-                        samples, str(root), filename="corner_multiband.png",
+                        corner_samples, str(root), filename="corner_multiband.png",
                         site_order=self._joint_corner_site_order(),
                     )
-            except Exception as error: skipped["corner"] = str(error)
-        elif self.samples is not None:
-            try:
-                from .samplers import hmc_one_sigma_kwargs
-
-                for band in self._model.bands:
-                    name, directory = band["name"], root / band["name"]
-                    sigma_json = hmc_one_sigma_kwargs(
-                        self._model.prob_model, self.samples, self.parameters,
-                        band["type_list"], directory,
-                        kwargs_from_params=lambda params, band_name=name: (
-                            self._model.prob_model.params2kwargs_by_band(params)[band_name]
-                        ),
-                    )
-                    with (directory / "kwargs_sigma.json").open("w") as stream:
-                        json.dump(sigma_json, stream, indent=2, default=json_serializer)
-                    files[f"{name}_kwargs_sigma"] = directory / "kwargs_sigma.json"
-            except Exception as error:
-                skipped["kwargs_sigma"] = str(error)
-        if self.samples is not None and include_corner:
-            try:
-                samples = {key: np.asarray(value) for key, value in self.samples.items()}
-                for band in self._model.bands:
-                    prefix = f"{band['site_prefix']}/"
-                    band_samples = {
-                        key[len(prefix):] if key.startswith(prefix) else key: value
-                        for key, value in samples.items()
-                        if "/" not in key or key.startswith(prefix)
-                    }
-                    plot_corner_traced_params(
-                        band_samples, str(root / band["name"]),
-                        filename="corner_traced_params.png", param_list=band["param_list"],
-                    )
-                plot_corner_traced_params(
-                    samples, str(root), filename="corner_multiband.png",
-                    site_order=self._joint_corner_site_order(),
-                )
-            except Exception as error:
-                skipped["hmc_corner"] = str(error)
+                except Exception as error:
+                    skipped["corner_multiband"] = str(error)
         files.update({"metrics": root / "metrics.json", "kwargs_result": root / "kwargs_result.json", "modeling_result": root / "modeling_result.fits"})
         return {"directory": root, "files": files, "skipped": skipped, "metrics": metrics}
 
@@ -710,11 +1142,30 @@ class MultiBandModel:
         }
 
     @staticmethod
+    def _joint_parameter_fits_key(name: str) -> str:
+        if name == "pixels_wn_dust_grid":
+            return "dust_pixels_wn"
+        return name.replace("/", "_")
+
+    @classmethod
+    def _split_joint_parameters(cls, joint_params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+        """Keep scalar joint parameters in JSON and route array/matrix ones to FITS."""
+        scalars: dict[str, Any] = {}
+        arrays: dict[str, np.ndarray] = {}
+        for name, value in joint_params.items():
+            arr = np.asarray(value)
+            if arr.size > 1 or arr.ndim > 1:
+                arrays[cls._joint_parameter_fits_key(name)] = arr
+            else:
+                scalars[name] = value
+        return scalars, arrays
+
+    @staticmethod
     def _joint_photometry_parameters(parameters):
         return {
             name: value for name, value in parameters.items()
             if name in {
-                "extinction_peak_av", "extinction_av_latent",
+                "extinction_peak_av", "extinction_av_latent", "extinction_r_v",
                 "n_dust_grid", "rho_dust_grid", "sigma_dust_grid", "pixels_wn_dust_grid",
             }
             or name.endswith("/source_color_scale")
@@ -821,9 +1272,24 @@ class MultiBandModel:
                     raise ValueError(f"{result_path}: missing inherited band(s) {sorted(missing)}.")
                 for band_name in self.observations.band_names:
                     self.initialization_paths_by_band[band_name] = self.initialization_path
+                joint_expected = self._joint_photometry_parameters(self.initial_parameters)
                 for name, value in inherited.get("joint_parameters", {}).items():
-                    if name in self._joint_photometry_parameters(self.initial_parameters):
+                    if name in joint_expected:
                         self.initial_parameters[name] = np.asarray(value)
+                fits_result_path = self.initialization_path / "modeling_result.fits"
+                if fits_result_path.is_file():
+                    from astropy.io import fits as astropy_fits
+
+                    with astropy_fits.open(fits_result_path) as hdul:
+                        for name, cur_val in joint_expected.items():
+                            if name in inherited.get("joint_parameters", {}):
+                                continue
+                            hdu_name = self._joint_parameter_fits_key(name).upper()
+                            if hdu_name in hdul and hdul[hdu_name].data is not None:
+                                cur_arr = np.asarray(cur_val)
+                                loaded = np.asarray(hdul[hdu_name].data, dtype=cur_arr.dtype)
+                                if loaded.shape == cur_arr.shape:
+                                    self.initial_parameters[name] = loaded
             self._apply_inherited_parametric_kwargs(kwargs_by_band, shared_mass_from=shared_mass_from)
             source_kind = "pixelated SVI" if any(
                 (source_values := values.get("kwargs_source", []))
@@ -910,6 +1376,7 @@ class MultiBandModel:
                 pixels_filename="kwargs_source_pixels_init.fits",
                 pixels_wn_filename="kwargs_source_pixels_wn_init.fits",
                 lens_light_pixels_prefix="kwargs_lens_light_pixels_init",
+                save_pixel_arrays=False,
             )
             model_image = np.asarray(band["lens_image"].model(**kwargs))
             observation = self.observations[name]
@@ -924,10 +1391,11 @@ class MultiBandModel:
                 "pixel_scale": observation.pixel_scale,
             })
         kwargs_path = root / "kwargs_init.json"
+        init_joint_scalars, _ = self._split_joint_parameters(self._joint_photometry_parameters(initial))
         with kwargs_path.open("w") as stream:
             json.dump(
                 {"kwargs_lens": shared_lens, "kwargs_by_band": kwargs_json_by_band,
-                 "joint_parameters": self._joint_photometry_parameters(initial)},
+                 "joint_parameters": init_joint_scalars},
                 stream, indent=2, default=json_serializer,
             )
         figure_path = root / "initial_guess_model.png"
@@ -1165,12 +1633,13 @@ class MultiBandModel:
                 site = f"{prefix}pixels_wn_source_grid"
                 if isinstance(pixels_wn, Mapping) and pixels_wn.get("file") and site in initial:
                     pixel_file = pixels_wn["file"]
+                    pixel_hdu = pixels_wn.get("hdu", 0)
                     pixel_path = None
                     search_dirs = []
                     if band_init_path is not None:
-                        search_dirs.extend([band_init_path, band_init_path / name])
+                        search_dirs.extend([band_init_path / name, band_init_path])
                     if self.initialization_path is not None:
-                        search_dirs.extend([self.initialization_path, self.initialization_path / name])
+                        search_dirs.extend([self.initialization_path / name, self.initialization_path])
                     for s_dir in search_dirs:
                         cand = Path(s_dir) / pixel_file
                         if cand.is_file():
@@ -1179,7 +1648,7 @@ class MultiBandModel:
                     if pixel_path is None or not pixel_path.is_file():
                         raise FileNotFoundError(f"Missing saved pixelated source coefficients: {pixel_file}")
                     from ._backend.storage import load_array_file
-                    initial[site] = jnp.asarray(load_array_file(pixel_path))
+                    initial[site] = jnp.asarray(load_array_file(pixel_path, hdu=pixel_hdu))
             if "likelihood_parameters" in inherited:
                 lp = inherited["likelihood_parameters"]
                 if isinstance(lp, Mapping) and "background_rms" in lp:

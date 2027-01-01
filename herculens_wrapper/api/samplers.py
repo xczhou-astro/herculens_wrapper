@@ -690,41 +690,56 @@ def hmc_one_sigma_kwargs(
     source = source_values[source_index] if source_index is not None else None
     if isinstance(source, Mapping):
         source.pop("pixels", None)
-        # ``pixels_wn`` is an internal latent field, not a physical source
-        # reconstruction.  Its conventional symmetric sigma map is retained.
-        if source.get("pixels_wn") is not None:
-            append_array_fits(
-                root / "kwargs_source_pixels_wn.fits",
-                source["pixels_wn"],
-                extension_name="SIGMA",
-            )
+        source.pop("pixels_wn", None)
     sigma_json = kwargs_best_to_json_pixelated_npy(
         one_sigma, str(root), type_list,
-        pixels_filename="kwargs_source_pixels.fits",
-        pixels_wn_filename="kwargs_source_pixels_wn.fits",
+        pixels_filename="modeling_result.fits",
+        pixels_wn_filename="modeling_result.fits",
         lens_light_pixels_prefix="kwargs_lens_light_pixels_sigma",
         save_pixel_arrays=False,
         references_already_saved=True,
-        pixels_wn_hdu="SIGMA",
+        pixels_hdu="SOURCE_PLANE_MEDIAN",
+        pixels_wn_hdu="SOURCE_PIXELS_WN",
+        extinction_filename="modeling_result.fits",
+        extinction_av_hdu="DUST_MAP_MEDIAN",
+        extinction_wn_hdu="DUST_PIXELS_WN",
     )
     source_json_values = sigma_json.get("kwargs_source") or []
     source_json = source_json_values[source_index] if source_index is not None else None
     if isinstance(source_json, dict):
         source_json.pop("pixels", None)
+        source_json.pop("pixels_wn", None)
         source_json["pixels_lower"] = {
             "_format": "pixelated_pixels_fits",
-            "file": "kwargs_source_pixels.fits",
-            "hdu": "LOWER",
+            "file": "modeling_result.fits",
+            "hdu": "SOURCE_PLANE_LOWER",
             "_unit": "pixel_flux",
             "_pixel_area_reference": "image_data_pixel",
         }
         source_json["pixels_upper"] = {
             "_format": "pixelated_pixels_fits",
-            "file": "kwargs_source_pixels.fits",
-            "hdu": "UPPER",
+            "file": "modeling_result.fits",
+            "hdu": "SOURCE_PLANE_UPPER",
             "_unit": "pixel_flux",
             "_pixel_area_reference": "image_data_pixel",
         }
+    ext_json = sigma_json.get("kwargs_extinction")
+    if isinstance(ext_json, dict):
+        ext_json.pop("pixels_wn_dust_grid", None)
+        if "av_map_2d" in ext_json:
+            ext_json.pop("av_map_2d", None)
+            ext_json["av_map_2d_lower"] = {
+                "_format": "pixelated_extinction_fits",
+                "file": "modeling_result.fits",
+                "hdu": "DUST_MAP_LOWER",
+                "_unit": "mag",
+            }
+            ext_json["av_map_2d_upper"] = {
+                "_format": "pixelated_extinction_fits",
+                "file": "modeling_result.fits",
+                "hdu": "DUST_MAP_UPPER",
+                "_unit": "mag",
+            }
     return sigma_json
 
 @dataclass
@@ -1672,7 +1687,18 @@ class FitResult:
         if source_plane is not None and pixelated_source_index is not None:
             kwargs_for_plots = deepcopy(kwargs_best)
             kwargs_for_plots["kwargs_source"][pixelated_source_index]["pixels"] = source_plane
-        kwargs_json = kwargs_best_to_json_pixelated_npy(kwargs_for_plots, str(directory), type_list)
+        kwargs_json = kwargs_best_to_json_pixelated_npy(
+            kwargs_for_plots, str(directory), type_list,
+            pixels_filename="modeling_result.fits",
+            pixels_wn_filename="modeling_result.fits",
+            save_pixel_arrays=False,
+            references_already_saved=True,
+            pixels_hdu="SOURCE_PLANE_MEDIAN",
+            pixels_wn_hdu="SOURCE_PIXELS_WN",
+            extinction_filename="modeling_result.fits",
+            extinction_av_hdu="DUST_MAP_MEDIAN",
+            extinction_wn_hdu="DUST_PIXELS_WN",
+        )
         # ``background_rms`` belongs to the likelihood rather than to a lens
         # or light profile, so params2kwargs() intentionally cannot represent
         # it.  Keep it beside the physical kwargs nevertheless: a subsequent
@@ -1688,37 +1714,24 @@ class FitResult:
         with kwargs_result_path.open("w") as stream:
             json.dump(kwargs_json, stream, indent=4, default=json_serializer)
 
-        # Keep the conventional source-pixel filename, but make RTU outputs
-        # self-contained: its physical, non-uniform source-plane cell corners
-        # live beside the primary brightness array in the same FITS file.
-        if getattr(model.lens_image, "_rtu_grid_source", False) and pixelated_source_index is not None:
-            try:
-                x_corners, y_corners = model.lens_image.get_rtu_source_plane_grid(
-                    kwargs_for_plots.get("kwargs_lens"),
-                )
-                save_rtu_source_fits(
-                    directory / "kwargs_source_pixels.fits",
-                    kwargs_for_plots["kwargs_source"][pixelated_source_index]["pixels"], x_corners, y_corners,
-                    polynomial_order=getattr(model.lens_image, "_rtu_polynomial_order", None),
-                )
-            except Exception as error:
-                skipped["rtu_source_fits"] = str(error)
-
-        # HMC evaluates every physical source reconstruction before taking its
-        # pixel-wise posterior summary.  Preserve the asymmetric intervals in
-        # the same FITS file as the median source instead of writing an RMS
-        # ``SIGMA`` extension.
+        extra_source_arrays: dict[str, np.ndarray] = {}
+        extra_source_headers: dict[str, dict[str, Any]] = {}
+        if pixelated_source_index is not None:
+            ks_src = kwargs_for_plots.get("kwargs_source", [])[pixelated_source_index]
+            if isinstance(ks_src, dict) and ks_src.get("pixels_wn") is not None:
+                extra_source_arrays["source_pixels_wn"] = np.asarray(ks_src["pixels_wn"])
         if self.samples is not None:
             source_lower = self.derived.get("source_plane_lower")
             source_upper = self.derived.get("source_plane_upper")
+            if source_lower is None and components is not None:
+                source_lower = components.get("source_plane_lower")
+            if source_upper is None and components is not None:
+                source_upper = components.get("source_plane_upper")
             if source_lower is not None and source_upper is not None:
-                try:
-                    from ._backend.storage import append_array_fits
-                    source_path = directory / "kwargs_source_pixels.fits"
-                    append_array_fits(source_path, source_lower, extension_name="LOWER")
-                    append_array_fits(source_path, source_upper, extension_name="UPPER")
-                except Exception as error:
-                    skipped["hmc_source_intervals"] = str(error)
+                extra_source_arrays["source_plane_lower"] = np.asarray(source_lower)
+                extra_source_arrays["source_plane_upper"] = np.asarray(source_upper)
+                extra_source_headers["source_plane_lower"] = {"BUNIT": "pixel_flux"}
+                extra_source_headers["source_plane_upper"] = {"BUNIT": "pixel_flux"}
 
         metrics = self.metrics()
         _write_fit_metrics(directory, metrics, model.num_sampling_parameters)
@@ -1726,22 +1739,11 @@ class FitResult:
             "metrics": directory / "metrics.json",
             "kwargs_result": kwargs_result_path,
         }
-        if getattr(model, "extinction", None) is not None:
-            from astropy.io import fits
 
-            extinction = self.get_extinction_map()
-            primary = fits.PrimaryHDU(extinction["extinction_mag"])
-            primary.header["BUNIT"] = "mag"
-            primary.header["BAND"] = extinction["band"]
-            if "peak_av" in extinction:
-                primary.header["PEAKAV"] = extinction["peak_av"]
-            primary.header["PIXSCALE"] = (model.data.pixel_scale, "arcsec per pixel")
-            primary.header.add_history("Band extinction at image pixel centres before PSF convolution.")
-            map_path = directory / "extinction_map.fits"
-            fits.HDUList([primary, fits.ImageHDU(extinction["transmission"], name="TRANSMISSION")]).writeto(
-                map_path, overwrite=True, checksum=True,
-            )
-            files["extinction_map"] = map_path
+        extinction_arrays: dict[str, np.ndarray] = {}
+        extinction_headers: dict[str, dict[str, Any]] = {}
+        svi_posterior_cache = None
+        svi_component_summary: dict[str, np.ndarray] | None = None
 
         history = self.loss_history
         if history is not None:
@@ -1760,31 +1762,81 @@ class FitResult:
                     jax.tree_util.tree_map(lambda value: jax.device_put(value, cpu), self.details["result"].params),
                     sample_shape=(2_000,),
                 )
+                svi_posterior_cache = posterior
+                self.derived["_svi_posterior"] = posterior
                 sigma_parameters = jax.tree_util.tree_map(
                     lambda value: np.asarray(value).std(axis=0), posterior,
                 )
                 sigma_kwargs = model.prob_model.params2kwargs(sigma_parameters)
-                sigma_source_values = sigma_kwargs.get("kwargs_source") or []
-                sigma_source_index = _pixelated_source_index(type_list, sigma_source_values)
-                sigma_source = (
-                    sigma_source_values[sigma_source_index]
-                    if sigma_source_index is not None else {}
+                from ._backend.inference import evaluate_mcmc_component_medians
+                per_draw = evaluate_mcmc_component_medians(
+                    model.prob_model,
+                    {k: np.asarray(v) for k, v in posterior.items()},
+                    batch_size=128,
+                    return_samples=True,
                 )
-                from ._backend.storage import append_array_fits
-                if sigma_source.get("pixels") is not None:
-                    append_array_fits(directory / "kwargs_source_pixels.fits", sigma_source["pixels"])
-                if sigma_source.get("pixels_wn") is not None:
-                    append_array_fits(directory / "kwargs_source_pixels_wn.fits", sigma_source["pixels_wn"])
+                svi_component_summary = {}
+                for key in ("total", "lens_light", "source", "source_plane"):
+                    if key in per_draw:
+                        arr = np.asarray(per_draw[key])
+                        svi_component_summary[key] = np.median(arr, axis=0)
+                        std = np.std(arr, axis=0)
+                        svi_component_summary[f"{key}_lower"] = std
+                        svi_component_summary[f"{key}_upper"] = std
+                if "source_plane_lower" in svi_component_summary:
+                    extra_source_arrays["source_plane_lower"] = svi_component_summary["source_plane_lower"]
+                    extra_source_arrays["source_plane_upper"] = svi_component_summary["source_plane_upper"]
+                    extra_source_headers["source_plane_lower"] = {"BUNIT": "pixel_flux"}
+                    extra_source_headers["source_plane_upper"] = {"BUNIT": "pixel_flux"}
                 sigma_json = kwargs_best_to_json_pixelated_npy(
                     sigma_kwargs, str(directory), type_list,
-                    pixels_filename="kwargs_source_pixels.fits",
-                    pixels_wn_filename="kwargs_source_pixels_wn.fits",
+                    pixels_filename="modeling_result.fits",
+                    pixels_wn_filename="modeling_result.fits",
                     lens_light_pixels_prefix="kwargs_lens_light_pixels_sigma",
                     save_pixel_arrays=False,
                     references_already_saved=True,
-                    pixels_hdu="SIGMA",
-                    pixels_wn_hdu="SIGMA",
+                    pixels_hdu="SOURCE_PLANE_LOWER",
+                    pixels_wn_hdu="SOURCE_PIXELS_WN",
+                    extinction_filename="modeling_result.fits",
+                    extinction_av_hdu="DUST_MAP_LOWER",
+                    extinction_wn_hdu="DUST_PIXELS_WN",
                 )
+                src_sig_list = sigma_json.get("kwargs_source") or []
+                src_sig_idx = _pixelated_source_index(type_list, src_sig_list)
+                if src_sig_idx is not None and isinstance(src_sig_list[src_sig_idx], dict):
+                    src_sig_list[src_sig_idx].pop("pixels", None)
+                    src_sig_list[src_sig_idx].pop("pixels_wn", None)
+                    src_sig_list[src_sig_idx]["pixels_lower"] = {
+                        "_format": "pixelated_pixels_fits",
+                        "file": "modeling_result.fits",
+                        "hdu": "SOURCE_PLANE_LOWER",
+                        "_unit": "pixel_flux",
+                        "_pixel_area_reference": "image_data_pixel",
+                    }
+                    src_sig_list[src_sig_idx]["pixels_upper"] = {
+                        "_format": "pixelated_pixels_fits",
+                        "file": "modeling_result.fits",
+                        "hdu": "SOURCE_PLANE_UPPER",
+                        "_unit": "pixel_flux",
+                        "_pixel_area_reference": "image_data_pixel",
+                    }
+                ext_sig = sigma_json.get("kwargs_extinction")
+                if isinstance(ext_sig, dict):
+                    ext_sig.pop("pixels_wn_dust_grid", None)
+                    if "av_map_2d" in ext_sig:
+                        ext_sig.pop("av_map_2d", None)
+                        ext_sig["av_map_2d_lower"] = {
+                            "_format": "pixelated_extinction_fits",
+                            "file": "modeling_result.fits",
+                            "hdu": "DUST_MAP_LOWER",
+                            "_unit": "mag",
+                        }
+                        ext_sig["av_map_2d_upper"] = {
+                            "_format": "pixelated_extinction_fits",
+                            "file": "modeling_result.fits",
+                            "hdu": "DUST_MAP_UPPER",
+                            "_unit": "mag",
+                        }
                 with (directory / "kwargs_sigma.json").open("w") as stream:
                     json.dump(sigma_json, stream, indent=4, default=json_serializer)
                 files["kwargs_sigma"] = directory / "kwargs_sigma.json"
@@ -1802,6 +1854,94 @@ class FitResult:
             except Exception as error:
                 skipped["kwargs_sigma"] = str(error)
 
+        if getattr(model, "extinction", None) is not None:
+            from .extinction import PixelatedExtinctionMap
+
+            screen = model.extinction
+            band = model.extinction_band
+            ext_posterior = self.samples if self.samples is not None else svi_posterior_cache
+            if isinstance(screen, PixelatedExtinctionMap) and ext_posterior is not None:
+                av_post = screen.posterior_av_maps(ext_posterior)
+                self.derived["_extinction_posterior"] = av_post
+                q16, q50, q84 = av_post["quantiles"]
+                if self.samples is not None:
+                    lower_err = np.maximum(q50 - q16, 0.0)
+                    upper_err = np.maximum(q84 - q50, 0.0)
+                    ext_summary = "PIXMED"
+                else:
+                    std_err = np.std(av_post["draws"], axis=0)
+                    lower_err = std_err
+                    upper_err = std_err
+                    ext_summary = "GUIDEMED"
+                rel_note = (
+                    "Relative band extinction anchored to min(ring) ~ 0"
+                    if getattr(screen, "zero_anchor_sigma", None) is not None
+                    else "Band extinction at image pixel centres before PSF"
+                )
+                extinction_arrays.update({
+                    "dust_map_median": q50,
+                    "dust_map_lower": lower_err,
+                    "dust_map_upper": upper_err,
+                })
+                extinction_headers.update({
+                    "dust_map_median": {
+                        "SUMMARY": ext_summary, "BUNIT": "mag", "BAND": band,
+                        "PIXSCALE": model.data.pixel_scale, "COMMENT": rel_note,
+                    },
+                    "dust_map_lower": {"SUMMARY": ext_summary, "BUNIT": "mag", "BAND": band},
+                    "dust_map_upper": {"SUMMARY": ext_summary, "BUNIT": "mag", "BAND": band},
+                })
+                if "pixels_wn_dust_grid" in self.parameters:
+                    extinction_arrays["dust_pixels_wn"] = np.asarray(self.parameters["pixels_wn_dust_grid"])
+                for key in screen.latent_sites:
+                    if key == "pixels_wn_dust_grid":
+                        continue
+                    if key in self.parameters:
+                        val = np.asarray(self.parameters[key])
+                        if val.ndim >= 1 and val.size > 1:
+                            extinction_arrays[f"dust_{key}"] = val
+                try:
+                    import matplotlib.pyplot as plt
+                    edge = q50.shape[0] * model.data.pixel_scale / 2.0
+                    extent = (-edge, edge, -edge, edge)
+                    mask = model.data.source_arc_mask
+                    mask_bool = mask.astype(bool) if mask is not None else np.ones_like(q50, dtype=bool)
+                    vmax_av = max(float(np.max(q50[mask_bool])) if np.any(mask_bool) else float(np.max(q50)), 0.5)
+                    vmax_err = max(
+                        float(np.max(lower_err[mask_bool])) if np.any(mask_bool) else float(np.max(lower_err)),
+                        float(np.max(upper_err[mask_bool])) if np.any(mask_bool) else float(np.max(upper_err)),
+                        0.1,
+                    )
+                    fig, axes = plt.subplots(1, 3, figsize=(11.5, 3.6), layout="constrained")
+                    im0 = axes[0].imshow(np.where(mask_bool, q50, np.nan), origin="lower", extent=extent, cmap="magma", vmin=0.0, vmax=vmax_av)
+                    axes[0].set_title(f"{band} Dust Map Median")
+                    fig.colorbar(im0, ax=axes[0], shrink=0.82, label="mag")
+                    im1 = axes[1].imshow(np.where(mask_bool, lower_err, np.nan), origin="lower", extent=extent, cmap="viridis", vmin=0.0, vmax=vmax_err)
+                    axes[1].set_title("Lower 1σ Error" if self.samples is not None else "1σ Error (Lower)")
+                    fig.colorbar(im1, ax=axes[1], shrink=0.82, label="mag")
+                    im2 = axes[2].imshow(np.where(mask_bool, upper_err, np.nan), origin="lower", extent=extent, cmap="viridis", vmin=0.0, vmax=vmax_err)
+                    axes[2].set_title("Upper 1σ Error" if self.samples is not None else "1σ Error (Upper)")
+                    fig.colorbar(im2, ax=axes[2], shrink=0.82, label="mag")
+                    for ax in axes:
+                        ax.set(xlabel="x (arcsec)", ylabel="y (arcsec)")
+                    fig.savefig(directory / "extinction_map.png", dpi=160, facecolor="white")
+                    plt.close(fig)
+                except Exception as error:
+                    skipped["extinction_map_plot"] = str(error)
+            else:
+                extinction = self.get_extinction_map()
+                av_arr = np.asarray(extinction["extinction_mag"])
+                zeros_arr = np.zeros_like(av_arr)
+                extinction_arrays.update({
+                    "dust_map_median": av_arr,
+                    "dust_map_lower": zeros_arr,
+                    "dust_map_upper": zeros_arr,
+                })
+                extinction_headers["dust_map_median"] = {
+                    "SUMMARY": "PARAMSET", "BUNIT": "mag", "BAND": extinction["band"],
+                    "PIXSCALE": model.data.pixel_scale,
+                }
+
         initial = model.initial_parameters
         if initial is not None:
             try:
@@ -1810,9 +1950,8 @@ class FitResult:
                     model.data.likelihood_noise, model.data.pixel_scale, str(directory),
                     model.num_sampling_parameters, type_list=type_list,
                     residual_vis_max=residual_vis_max, fit_mask_bool=model.data.likelihood_mask,
-                    save_initial_kwargs=not (directory / "kwargs_init.json").is_file(),
+                    save_initial_kwargs=False,
                 )
-                files["kwargs_init"] = directory / "kwargs_init.json"
             except Exception as error:
                 skipped["initial_guess"] = str(error)
 
@@ -1847,47 +1986,300 @@ class FitResult:
         source_arrays = _source_plane_fits_arrays(
             self, model, kwargs_best, type_list, components,
         )
-        if components is not None:
-            lens_light = np.asarray(components["lens_light"])
-        elif kwargs_best.get("kwargs_lens_light"):
-            lens_light = np.asarray(model.lens_image.model(
-                **kwargs_best, source_add=False, lens_light_add=True,
+        if "source_plane" in source_arrays:
+            source_arrays["source_plane_median"] = source_arrays.pop("source_plane")
+        if svi_component_summary is not None and "source_plane" in svi_component_summary:
+            source_arrays["source_plane_median"] = svi_component_summary["source_plane"]
+
+        comp_src = components if components is not None else svi_component_summary
+        if comp_src is not None:
+            model_median = np.asarray(comp_src["total"])
+            model_lower = np.asarray(comp_src.get("total_lower", np.zeros_like(model_median)))
+            model_upper = np.asarray(comp_src.get("total_upper", np.zeros_like(model_median)))
+            lens_light_median = np.asarray(comp_src["lens_light"])
+            lens_light_lower = np.asarray(comp_src.get("lens_light_lower", np.zeros_like(lens_light_median)))
+            lens_light_upper = np.asarray(comp_src.get("lens_light_upper", np.zeros_like(lens_light_median)))
+            ring_median = np.asarray(comp_src["source"])
+            ring_lower = np.asarray(comp_src.get("source_lower", np.zeros_like(ring_median)))
+            ring_upper = np.asarray(comp_src.get("source_upper", np.zeros_like(ring_median)))
+        else:
+            model_median = np.asarray(best_fit_model)
+            model_lower = np.zeros_like(model_median)
+            model_upper = np.zeros_like(model_median)
+            if kwargs_best.get("kwargs_lens_light"):
+                lens_light_median = np.asarray(model.lens_image.model(
+                    **kwargs_best, source_add=False, lens_light_add=True,
+                    point_source_add=False,
+                ))
+            else:
+                lens_light_median = np.zeros_like(model_median)
+            lens_light_lower = np.zeros_like(lens_light_median)
+            lens_light_upper = np.zeros_like(lens_light_median)
+            ring_median = np.asarray(model.lens_image.model(
+                **kwargs_best, source_add=True, lens_light_add=False,
                 point_source_add=False,
             ))
-        else:
-            lens_light = np.zeros_like(best_fit_model)
+            ring_lower = np.zeros_like(ring_median)
+            ring_upper = np.zeros_like(ring_median)
+
         summary = (
             "PIXMED" if self.samples is not None
             else "GUIDEMED" if self.details.get("guide") is not None
             else "PARAMSET"
         )
-        model_name = "median_model" if summary != "PARAMSET" else "best_fit_model"
+
         from ._backend.storage import save_named_arrays_fits
         save_named_arrays_fits(directory / "modeling_result.fits", {
-            model_name: best_fit_model,
+            "model_median": model_median,
+            "model_lower": model_lower,
+            "model_upper": model_upper,
+            "lens_light_median": lens_light_median,
+            "lens_light_lower": lens_light_lower,
+            "lens_light_upper": lens_light_upper,
+            "ring_median": ring_median,
+            "ring_lower": ring_lower,
+            "ring_upper": ring_upper,
+            "source_plane_median": source_arrays.get("source_plane_median"),
+            "source_plane_lower": extra_source_arrays.get("source_plane_lower"),
+            "source_plane_upper": extra_source_arrays.get("source_plane_upper"),
+            **extinction_arrays,
             "image_data": model.data.likelihood_image,
             "noise_map": output_noise,
             "psf": model.data.psf,
-            "lens_light": lens_light,
-            **source_arrays,
+            "source_x": source_arrays.get("source_x"),
+            "source_y": source_arrays.get("source_y"),
+            "source_x_corners": source_arrays.get("source_x_corners"),
+            "source_y_corners": source_arrays.get("source_y_corners"),
+            "source_pixels_wn": extra_source_arrays.get("source_pixels_wn"),
             "source_arc_mask": model.data.source_arc_mask,
             "contaminate_mask": model.data.contaminate_mask,
             "fit_mask_bool": model.data.likelihood_mask,
         }, extension_headers={
-            model_name: {"SUMMARY": summary},
-            "lens_light": {"SUMMARY": summary},
-            "source_plane": {"SUMMARY": summary, "BUNIT": "pixel_flux"},
+            "model_median": {"SUMMARY": summary},
+            "model_lower": {"SUMMARY": summary},
+            "model_upper": {"SUMMARY": summary},
+            "lens_light_median": {"SUMMARY": summary},
+            "lens_light_lower": {"SUMMARY": summary},
+            "lens_light_upper": {"SUMMARY": summary},
+            "ring_median": {"SUMMARY": summary},
+            "ring_lower": {"SUMMARY": summary},
+            "ring_upper": {"SUMMARY": summary},
+            "source_plane_median": {"SUMMARY": summary, "BUNIT": "pixel_flux"},
             "psf": {"PSFSSAMP": model.data.psf_supersampling_factor},
             "source_x": {"BUNIT": "arcsec"},
             "source_y": {"BUNIT": "arcsec"},
             "source_x_corners": {"BUNIT": "arcsec"},
             "source_y_corners": {"BUNIT": "arcsec"},
+            **extra_source_headers,
+            **extinction_headers,
         })
+        for stale in (
+            directory / "kwargs_source_pixels_init.fits",
+            directory / "kwargs_source_pixels_wn_init.fits",
+            directory / "kwargs_source_pixels.fits",
+            directory / "kwargs_source_pixels_wn.fits",
+            directory / "extinction_map.fits",
+        ):
+            if stale.is_file():
+                stale.unlink()
         files["modeling_result"] = directory / "modeling_result.fits"
         for filename in directory.iterdir():
             if filename.suffix == ".png":
                 files[filename.stem] = filename
         return {"directory": directory, "files": files, "skipped": skipped}
+
+    def evaluate_extinction_recovery(
+        self,
+        *,
+        true_av: np.ndarray | None = None,
+        ring_mask: np.ndarray | None = None,
+        true_mass: Sequence[Mapping[str, Any]] | None = None,
+        clumps: Mapping[str, tuple[float, float]] | None = None,
+        clump_radius: float = 0.12,
+        save_dir: str | Path | None = None,
+        prefix: str = "result",
+        extra_metadata: Mapping[str, Any] | None = None,
+        svi_draws: int = 800,
+        seed: int = 777,
+    ) -> dict[str, Any]:
+        """Summarize extinction and mass posteriors, optionally against ground truth.
+
+        Works for both HMC and SVI fits. When ``true_av`` is ``None`` (e.g. real
+        observations), truth-dependent metrics and ``{prefix}_dust_recovery.png``
+        are skipped while data-driven summary statistics and ``{prefix}_summary.json``
+        are still produced.
+        """
+        import matplotlib.pyplot as plt
+
+        model = self._require_model()
+        img = np.asarray(model.data.likelihood_image, dtype=float)
+        noise = np.asarray(model.data.likelihood_noise, dtype=float)
+        pixel_scale = float(model.data.pixel_scale)
+        band = getattr(model, "extinction_band", "BAND")
+        screen = getattr(model, "extinction", None)
+
+        if ring_mask is None:
+            arc_mask = model.data.source_arc_mask
+            mask_bool = np.asarray(arc_mask, dtype=bool) if arc_mask is not None else np.ones_like(img, dtype=bool)
+        else:
+            mask_bool = np.asarray(ring_mask, dtype=bool)
+
+        posterior: Mapping[str, Any] | None = self.samples
+        if posterior is None:
+            posterior = self.derived.get("_svi_posterior")
+        if posterior is None and self.details.get("guide") is not None and self.details.get("result") is not None:
+            import jax
+            cpu = jax.devices("cpu")[0]
+            posterior = self.details["guide"].sample_posterior(
+                jax.random.PRNGKey(int(seed)),
+                jax.tree_util.tree_map(lambda v: jax.device_put(v, cpu), self.details["result"].params),
+                sample_shape=(int(svi_draws),),
+            )
+            self.derived["_svi_posterior"] = posterior
+
+        av_post = self.derived.get("_extinction_posterior")
+        if av_post is None and screen is not None and posterior is not None and hasattr(screen, "posterior_av_maps"):
+            av_post = screen.posterior_av_maps(posterior)
+            self.derived["_extinction_posterior"] = av_post
+
+        model_img = self.derived.get("model")
+        if model_img is None:
+            model_img = model.lens_image.model(**self._kwargs_result())
+        resid = (np.asarray(model_img, dtype=float) - img) / noise
+
+        ny, nx = mask_bool.shape
+        yy, xx = np.indices((ny, nx), dtype=float)
+        x_grid = (xx - (nx - 1) / 2.0) * pixel_scale
+        y_grid = (yy - (ny - 1) / 2.0) * pixel_scale
+        quantiles = [0.16, 0.50, 0.84]
+
+        if av_post is not None:
+            draws = np.asarray(av_post["draws"], dtype=float)
+            q16, q50, q84 = (np.asarray(q, dtype=float) for q in av_post["quantiles"])
+            half68 = np.asarray(av_post["half68"], dtype=float)
+        else:
+            draws = np.zeros((10, ny, nx), dtype=float)
+            q16 = q50 = q84 = half68 = np.zeros((ny, nx), dtype=float)
+
+        metrics: dict[str, Any] = {
+            "chi2_total": float(np.sum(resid ** 2)),
+            "chi2_per_pixel": float(np.mean(resid ** 2)),
+            "chi2_ring_per_pixel": float(np.mean(resid[mask_bool] ** 2)) if np.any(mask_bool) else float("nan"),
+            "ring_median_half68_mag": float(np.median(half68[mask_bool])) if np.any(mask_bool) else 0.0,
+            "ring_av_p16_p50_p84_max": [
+                float(np.percentile(q50[mask_bool], 16)),
+                float(np.percentile(q50[mask_bool], 50)),
+                float(np.percentile(q50[mask_bool], 84)),
+                float(np.max(q50[mask_bool])),
+            ] if np.any(mask_bool) else [0.0, 0.0, 0.0, 0.0],
+        }
+
+        true_av_arr = np.asarray(true_av, dtype=float) if true_av is not None else None
+        if true_av_arr is not None and np.any(mask_bool):
+            err_ring = q50[mask_bool] - true_av_arr[mask_bool]
+            cov68 = float(np.mean((q16[mask_bool] <= true_av_arr[mask_bool]) & (true_av_arr[mask_bool] <= q84[mask_bool])))
+            std_t = float(np.std(true_av_arr[mask_bool]))
+            std_p = float(np.std(q50[mask_bool]))
+            corr_r = float(np.corrcoef(q50[mask_bool], true_av_arr[mask_bool])[0, 1]) if (std_t > 1e-6 and std_p > 1e-6) else 0.0
+            metrics.update({
+                "ring_rmse_mag": float(np.sqrt(np.mean(err_ring ** 2))),
+                "ring_median_bias_mag": float(np.median(err_ring)),
+                "ring_pearson_r": corr_r,
+                "ring_68_coverage": cov68,
+            })
+
+        if clumps:
+            clump_stats: dict[str, Any] = {}
+            for cname, (cx, cy) in clumps.items():
+                cmask = mask_bool & (np.hypot(x_grid - cx, y_grid - cy) <= float(clump_radius))
+                if not np.any(cmask):
+                    continue
+                md = draws[:, cmask].mean(axis=1)
+                q = np.quantile(md, quantiles)
+                entry: dict[str, Any] = {
+                    "n_pixels": int(cmask.sum()),
+                    "pred_p16_p50_p84_mag": q.tolist(),
+                    "chi2_per_pixel": float(np.mean(resid[cmask] ** 2)),
+                }
+                if true_av_arr is not None:
+                    t_mean = float(true_av_arr[cmask].mean())
+                    entry["true_mean_mag"] = t_mean
+                    entry["bias_mag"] = float(q[1] - t_mean)
+                clump_stats[cname] = entry
+            metrics[f"clump_cores_{str(clump_radius).replace('.', 'p')}arcsec"] = clump_stats
+
+        mass_stats: dict[str, Any] = {}
+        if posterior is not None:
+            if true_mass is not None:
+                for idx, prof in enumerate(true_mass):
+                    prof_eval = dict(prof)
+                    if "e1" in prof and "e2" in prof and f"lens_q_{idx}" in posterior and f"lens_phi_{idx}" in posterior:
+                        e = float(np.hypot(float(prof["e1"]), float(prof["e2"])))
+                        prof_eval["q"] = (1.0 - e) / (1.0 + e)
+                        prof_eval["phi"] = float(np.rad2deg(0.5 * np.arctan2(float(prof["e2"]), float(prof["e1"]))))
+                    for k, true_v in prof_eval.items():
+                        site = f"lens_{k}_{idx}"
+                        if site in posterior:
+                            vals = np.asarray(posterior[site]).reshape(-1)
+                            q = np.quantile(vals, quantiles)
+                            mass_stats[k] = {
+                                "truth": float(true_v),
+                                "p16_p50_p84": q.tolist(),
+                                "bias_median": float(q[1] - float(true_v)),
+                            }
+            else:
+                for site, vals in posterior.items():
+                    if site.startswith("lens_") and not site.startswith("lens_light_"):
+                        arr = np.asarray(vals).reshape(-1)
+                        mass_stats[site] = {"p16_p50_p84": np.quantile(arr, quantiles).tolist()}
+        metrics["mass"] = mass_stats
+
+        if save_dir is not None:
+            out_dir = Path(save_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            summary_payload = dict(extra_metadata or {})
+            summary_payload.update(metrics)
+            (out_dir / f"{prefix}_summary.json").write_text(json.dumps(summary_payload, indent=2) + "\n")
+
+            if true_av_arr is not None:
+                lower_err = np.maximum(q50 - q16, 0.0)
+                upper_err = np.maximum(q84 - q50, 0.0)
+                edge = ny * pixel_scale / 2.0
+                extent = (-edge, edge, -edge, edge)
+                vmax = max(float(np.max(true_av_arr[mask_bool])), float(np.max(q50[mask_bool])), 0.5) if np.any(mask_bool) else 0.5
+                vmax_err = max(float(np.max(lower_err[mask_bool])), float(np.max(upper_err[mask_bool])), 0.1) if np.any(mask_bool) else 0.1
+                fig, axes = plt.subplots(2, 3, figsize=(11.5, 7.0), layout="constrained")
+                im0 = axes[0, 0].imshow(np.where(mask_bool, true_av_arr, np.nan), origin="lower", extent=extent, cmap="magma", vmin=0.0, vmax=vmax)
+                axes[0, 0].set_title("True A(x, y)")
+                fig.colorbar(im0, ax=axes[0, 0], shrink=0.82, label="mag")
+
+                im1 = axes[0, 1].imshow(np.where(mask_bool, q50, np.nan), origin="lower", extent=extent, cmap="magma", vmin=0.0, vmax=vmax)
+                axes[0, 1].set_title(f"{band} {prefix.upper()} Recovered (Median)")
+                fig.colorbar(im1, ax=axes[0, 1], shrink=0.82, label="mag")
+
+                im2 = axes[0, 2].imshow(np.where(mask_bool, q50 - true_av_arr, np.nan), origin="lower", extent=extent, cmap="RdBu_r", vmin=-0.8, vmax=0.8)
+                axes[0, 2].set_title(f"Diff (RMSE={metrics['ring_rmse_mag']:.3f}, r={metrics['ring_pearson_r']:.3f})")
+                fig.colorbar(im2, ax=axes[0, 2], shrink=0.82, label="pred - true (mag)")
+
+                im3 = axes[1, 0].imshow(np.where(mask_bool, lower_err, np.nan), origin="lower", extent=extent, cmap="viridis", vmin=0.0, vmax=vmax_err)
+                axes[1, 0].set_title("Lower 1σ Error (p50 - p16)")
+                fig.colorbar(im3, ax=axes[1, 0], shrink=0.82, label="mag")
+
+                im4 = axes[1, 1].imshow(np.where(mask_bool, upper_err, np.nan), origin="lower", extent=extent, cmap="viridis", vmin=0.0, vmax=vmax_err)
+                axes[1, 1].set_title("Upper 1σ Error (p84 - p50)")
+                fig.colorbar(im4, ax=axes[1, 1], shrink=0.82, label="mag")
+
+                im5 = axes[1, 2].imshow(resid, origin="lower", extent=extent, cmap="RdBu_r", vmin=-4.0, vmax=4.0)
+                axes[1, 2].set_title(f"Norm Resid (χ²/pix={metrics['chi2_per_pixel']:.2f}, ring={metrics['chi2_ring_per_pixel']:.2f})")
+                fig.colorbar(im5, ax=axes[1, 2], shrink=0.82, label="σ")
+
+                lim = min(edge, 0.95)
+                for ax in axes.ravel():
+                    ax.set(xlim=(-lim, lim), ylim=(-lim, lim), xlabel="x (arcsec)", ylabel="y (arcsec)")
+                fig.savefig(out_dir / f"{prefix}_dust_recovery.png", dpi=160, facecolor="white")
+                plt.close(fig)
+
+        return metrics
 
 
 @dataclass

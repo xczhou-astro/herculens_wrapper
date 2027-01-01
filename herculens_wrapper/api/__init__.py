@@ -24,7 +24,7 @@ from .session import SingleBandModel
 from .physics import LensGeometry, enclosed_mass_from_kwargs
 from .mass_posterior import summarize_hmc_lens
 from .utils import detect_gpus, fit_analytic_pixelated_source
-from .visualization import plot_single_band_data
+from .visualization import plot_modeling_result, plot_single_band_data
 __all__ = [
     "EPL", "ExtinctionScreen", "RelativeExtinctionScreen", "FitResult", "GNFWHalo", "GNFWHaloMGE", "LensGeometry", "LensProfileCollection",
     "LightProfile", "MassProfile", "ModelDefinition", "MultiBandData",
@@ -35,6 +35,6 @@ __all__ = [
     "Shear", "SIE", "SingleBandData", "SingleBandModel", "SingleBandResultsCombination",
     "SIS", "StellarMassMGE", "analyze_hmc_degeneracies", "build_bandpass_map", "build_ccm89_ab_bandpass_map", "build_disc_crossing_masks", "compare_hmc_truth",
     "create_pixel_grids", "create_source_arc_mask_from_radius", "detect_gpus", "enclosed_mass_from_kwargs",
-    "extinction_curve", "fit_analytic_pixelated_source", "is_completed_svi_run", "plot_single_band_data",
+    "extinction_curve", "fit_analytic_pixelated_source", "is_completed_svi_run", "plot_modeling_result", "plot_single_band_data",
     "summarize_hmc_lens",
 ]

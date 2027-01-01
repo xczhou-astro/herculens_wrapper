@@ -31,7 +31,18 @@ _MATERN_HYPERPARAMETER_SITES = frozenset({
     'sigma_source_grid',
     'pow_lam_source_grid',
     'scale_lam_source_grid',
+    'n_dust_grid',
+    'rho_dust_grid',
+    'sigma_dust_grid',
+    'pow_lam_dust_grid',
+    'scale_lam_dust_grid',
 })
+
+
+def _is_mass_profile_site(name):
+    """Return True if *name* is a lens mass profile sample site."""
+    base_name = str(name).split('[', 1)[0].rsplit('/', 1)[-1]
+    return base_name.startswith('lens_') and not base_name.startswith('lens_light_')
 
 
 def _pixelated_source_entry(kwargs):
@@ -1713,6 +1724,7 @@ def plot_corner_traced_params(
     filename='corner_traced_params.png',
     param_list=None,
     site_order=None,
+    mass_only=True,
 ):
     if corner is None:
         print(f'[plots] corner package not installed; skipping {filename}')
@@ -1734,11 +1746,14 @@ def plot_corner_traced_params(
         return (1, name)
 
     sorted_keys = sorted(samples.keys(), key=key_fn)
+    has_mass_sites = any(_is_mass_profile_site(k) for k in sorted_keys)
 
     cols = []
     labels = []
     for name in sorted_keys:
         if name in exclude or name.startswith('ps_') or _is_matern_hyperparameter(name):
+            continue
+        if mass_only and has_mass_sites and not _is_mass_profile_site(name):
             continue
         arr = np.asarray(samples[name])
         if arr.ndim == 1:
